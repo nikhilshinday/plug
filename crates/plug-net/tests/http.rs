@@ -587,6 +587,7 @@ async fn web_dir_serves_assets_and_client_routes_and_preserves_api_404() {
     );
 }
 
+mod oidc;
 mod passkey;
 
 #[tokio::test]

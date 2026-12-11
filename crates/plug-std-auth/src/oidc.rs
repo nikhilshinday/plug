@@ -5,9 +5,21 @@ use plug_plugin_api::*;
 use serde_json::{Map, Value};
 use std::sync::Arc;
 
-/// One trusted issuer, audience, key and pinned algorithm per verifier.
+mod jwks;
+use jwks::Jwks;
+pub use jwks::{OidcDiscovery, OidcTokenEndpoint, oidc_endpoint};
+
+pub const OIDC_ID: &str = "builtin.oidc";
+pub const JWKS_ALGORITHMS: &[Algorithm] = &[Algorithm::RS256, Algorithm::ES256, Algorithm::EdDSA];
+
+enum Keys {
+    Static(DecodingKey),
+    Remote(Jwks),
+}
+
+/// One trusted issuer and bearer audience, with static or rotating signing keys.
 pub struct OidcJwtAuthPlugin {
-    key: DecodingKey,
+    keys: Keys,
     validation: Validation,
     clock: Arc<dyn Clock>,
 }
@@ -33,23 +45,97 @@ impl OidcJwtAuthPlugin {
                 "unsupported OIDC verifier configuration",
             ));
         }
-        let mut validation = Validation::new(algorithm);
-        validation.set_issuer(&[issuer]);
-        validation.set_audience(&[audience]);
-        validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
-        // NumericDate validation uses the host clock below.
-        validation.validate_exp = false;
-        validation.validate_nbf = false;
-        validation.leeway = 0;
         Ok(Self {
-            key,
-            validation,
+            keys: Keys::Static(key),
+            validation: validation(issuer, audience, &[algorithm]),
             clock,
         })
     }
 
-    fn verify(&self, token: &str) -> Result<ActorContext, ApiError> {
-        let claims = decode::<Map<String, Value>>(token, &self.key, &self.validation)
+    pub async fn from_jwks(
+        issuer: &str,
+        audience: &str,
+        jwks_uri: Option<&str>,
+        algorithms: &[Algorithm],
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, ApiError> {
+        jwks::issuer_url(issuer)?;
+        if audience.is_empty()
+            || algorithms.is_empty()
+            || !algorithms.iter().all(|alg| JWKS_ALGORITHMS.contains(alg))
+        {
+            return Err(ApiError::new(
+                ErrorCode::InvalidRequest,
+                "invalid OIDC audience or algorithms",
+            ));
+        }
+        let uri = match jwks_uri {
+            Some(uri) => oidc_endpoint(uri)?,
+            None => {
+                let metadata = OidcDiscovery::fetch(issuer).await?;
+                oidc_endpoint(
+                    metadata
+                        .jwks_uri
+                        .as_deref()
+                        .ok_or_else(|| jwks::config_error("missing jwks_uri"))?,
+                )?
+            }
+        };
+        Ok(Self {
+            keys: Keys::Remote(Jwks::new(uri)?),
+            validation: validation(issuer, audience, algorithms),
+            clock,
+        })
+    }
+
+    /// Browser ID tokens are issued to the relying party's client ID, which can
+    /// differ from the resource server audience used for bearer authentication.
+    pub async fn verify_id_token(
+        &self,
+        token: &str,
+        client_id: &str,
+        expected_nonce: &str,
+    ) -> Result<ActorContext, ApiError> {
+        let mut validation = self.validation.clone();
+        validation.set_audience(&[client_id]);
+        let actor = self.verify(token, validation).await?;
+        let claims = &actor.claims;
+        let multiple = claims["aud"].as_array().is_some_and(|a| a.len() > 1);
+        if client_id.is_empty()
+            || expected_nonce.is_empty()
+            || claims.get("nonce").and_then(Value::as_str) != Some(expected_nonce)
+            || ((multiple || claims.contains_key("azp"))
+                && claims.get("azp").and_then(Value::as_str) != Some(client_id))
+        {
+            return Err(super::invalid());
+        }
+        Ok(actor)
+    }
+
+    async fn verify(
+        &self,
+        token: &str,
+        mut validation: Validation,
+    ) -> Result<ActorContext, ApiError> {
+        let remote;
+        let key = match &self.keys {
+            Keys::Static(key) => key,
+            Keys::Remote(jwks) => {
+                let header = jsonwebtoken::decode_header(token).map_err(|_| super::invalid())?;
+                if !validation.algorithms.contains(&header.alg) {
+                    return Err(super::invalid());
+                }
+                let kid = header
+                    .kid
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(super::invalid)?;
+                remote = jwks.key(&kid, header.alg).await?;
+                // The matching JWK has established the one algorithm for this key.
+                validation.algorithms = vec![header.alg];
+                &remote
+            }
+        };
+        let claims = decode::<Map<String, Value>>(token, key, &validation)
             .map_err(|_| super::invalid())?
             .claims;
         let exp = claims
@@ -90,10 +176,23 @@ impl OidcJwtAuthPlugin {
     }
 }
 
+fn validation(issuer: &str, audience: &str, algorithms: &[Algorithm]) -> Validation {
+    let mut validation = Validation::new(algorithms[0]);
+    validation.algorithms = algorithms.to_vec();
+    validation.set_issuer(&[issuer]);
+    validation.set_audience(&[audience]);
+    validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
+    // NumericDate validation uses the host clock.
+    validation.validate_exp = false;
+    validation.validate_nbf = false;
+    validation.leeway = 0;
+    validation
+}
+
 #[async_trait]
 impl AuthenticationPlugin for OidcJwtAuthPlugin {
     fn id(&self) -> &str {
-        "builtin.oidc"
+        OIDC_ID
     }
     async fn authenticate(
         &self,
@@ -102,7 +201,7 @@ impl AuthenticationPlugin for OidcJwtAuthPlugin {
         let Some(token) = super::bearer(req).filter(|t| t.split('.').count() == 3) else {
             return Ok(AuthenticationOutcome::Abstain);
         };
-        Ok(match self.verify(token) {
+        Ok(match self.verify(token, self.validation.clone()).await {
             Ok(actor) => AuthenticationOutcome::Authenticated(actor),
             Err(err) => AuthenticationOutcome::Rejected(err),
         })

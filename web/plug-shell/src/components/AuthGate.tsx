@@ -265,6 +265,8 @@ export function AuthGate({
     [busy, setBusy] = useState(false),
     [tab, setTab] = useState<"passkey" | "token">("passkey"),
     [value, setValue] = useState("");
+  const [oidc, setOidc] = useState<Session["oidc"]>();
+  const [ssoError, setSsoError] = useState("");
   const blocked = client.demo ? null : passkeyBlockedReason();
   useLayoutEffect(() => {
     if (!session?.actor || session.authenticated === false) return;
@@ -281,7 +283,20 @@ export function AuthGate({
     client
       .me()
       .then((s) => {
-        if (active) setSession(s);
+        if (!active) return;
+        setSession(s);
+        setOidc(s.oidc);
+        if (s.oidc?.enabled) {
+          const url = new URL(window.location.href);
+          const reason = url.searchParams.get("auth_error");
+          if (reason !== null) {
+            setSsoError(reason === "not_authorized"
+              ? "Your account is not bound to a principal in this space. Ask a space admin to grant access."
+              : "SSO sign-in failed. Please try again.");
+            url.searchParams.delete("auth_error");
+            history.replaceState(history.state, "", url);
+          }
+        }
       })
       .catch((err) => {
         if (!active) return;
@@ -315,6 +330,9 @@ export function AuthGate({
       if (!(e instanceof PlugError && e.status === 401)) setError(String(e));
     }
   };
+  const ssoAlert = oidc?.enabled && ssoError
+    ? <Callout tone="danger" role="alert">{ssoError}</Callout>
+    : null;
   if (session && session.authenticated !== false && session.actor)
     return (
       <>
@@ -323,6 +341,7 @@ export function AuthGate({
             {error}
           </div>
         )}
+        {ssoAlert}
         {children(session, signout)}
       </>
     );
@@ -369,6 +388,14 @@ export function AuthGate({
           </Button>
         ) : (
           <>
+            {oidc?.enabled && (
+              <>
+                {ssoAlert}
+                <Button size="touch" onClick={() => client.startOidc(oidc.login_url)}>
+                  Sign in with {oidc.display_name}
+                </Button>
+              </>
+            )}
             <Segmented
               label="Sign-in method"
               className="w-full [&>button]:flex-1"
@@ -408,6 +435,7 @@ export function AuthGate({
                         )
                       : await client.login(value.trim());
                   setValue("");
+                  setSsoError("");
                   setSession(result.actor ? result : await client.me());
                 } catch (err) {
                   setError(String(err));
@@ -427,7 +455,7 @@ export function AuthGate({
                   autoComplete="off"
                 />
               </Label>
-              <Button type="submit" size="touch" disabled={busy || passkeyBlocked}>
+              <Button type="submit" variant={oidc?.enabled ? "secondary" : "default"} size="touch" disabled={busy || passkeyBlocked}>
                 {busy ? "Signing in…" : "Sign in"}
               </Button>
             </form>

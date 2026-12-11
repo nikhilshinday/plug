@@ -185,7 +185,10 @@ export class PlugClient {
       assertion,
     );
   }
-  me() {
+  startOidc(loginUrl: string) {
+    window.location.assign(loginUrl + "?return_to=" + encodeURIComponent(window.location.hash || ""));
+  }
+  me(): Promise<Session> {
     return this.demo
       ? Promise.resolve(this.demo.session())
       : this.json<Session>(

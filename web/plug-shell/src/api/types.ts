@@ -23,6 +23,7 @@ export interface Actor {
 }
 export interface Session {
   authenticated?: boolean;
+  oidc?: { enabled: false } | { enabled: true; display_name: string; login_url: string };
   actor?: Actor;
   principal_node?: GraphNode;
 }

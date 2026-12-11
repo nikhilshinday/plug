@@ -171,3 +171,43 @@ it("returns an expired session to sign-in and handles expiry again after token l
   login("fresh");
   await expire();
 });
+
+const browserLogin = {
+  enabled: true as const,
+  display_name: "Organization SSO",
+  login_url: "/v1/spaces/work/auth/oidc/start",
+};
+
+it("starts the discovered SSO login and preserves the shell fragment", async () => {
+  const c = new PlugClient("work");
+  vi.spyOn(c, "me").mockResolvedValue({ authenticated: false, oidc: browserLogin });
+  const assign = vi.fn();
+  vi.stubGlobal("location", { ...location, hash: "#work/a?view=open", assign });
+  render(<AuthGate client={c} offline={vi.fn()}>{() => null}</AuthGate>);
+  fireEvent.click(await screen.findByRole("button", { name: "Sign in with Organization SSO" }));
+  expect(assign).toHaveBeenCalledWith(browserLogin.login_url + "?return_to=%23work%2Fa%3Fview%3Dopen");
+  expect(screen.getByText("Passkey")).toBeTruthy();
+  expect(screen.getByText("Token / OIDC")).toBeTruthy();
+});
+
+it.each([
+  ["not_authorized", "Your account is not bound to a principal in this space. Ask a space admin to grant access."],
+  ["idp_error", "SSO sign-in failed. Please try again."],
+])("explains %s and removes only the error parameter", async (reason, message) => {
+  history.replaceState(null, "", "/?space=work&auth_error=" + reason + "#tasks");
+  const c = new PlugClient("work");
+  vi.spyOn(c, "me").mockResolvedValue({ authenticated: false, oidc: browserLogin });
+  render(<AuthGate client={c} offline={vi.fn()}>{() => null}</AuthGate>);
+  expect((await screen.findByRole("alert")).textContent).toBe(message);
+  expect(location.search + location.hash).toBe("?space=work#tasks");
+});
+
+it("keeps manual login when browser SSO is absent", async () => {
+  history.replaceState(null, "", "/?auth_error=idp_error");
+  const c = new PlugClient("work");
+  vi.spyOn(c, "me").mockResolvedValue({ authenticated: false });
+  render(<AuthGate client={c} offline={vi.fn()}>{() => null}</AuthGate>);
+  await screen.findByLabelText("Registered credential ID");
+  expect(screen.queryByRole("button", { name: /Sign in with/ })).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
+});

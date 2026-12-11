@@ -2187,6 +2187,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tower-http",
+ "url",
 ]
 
 [[package]]
@@ -2384,6 +2385,7 @@ dependencies = [
  "plug-kernel",
  "plug-model",
  "plug-plugin-api",
+ "reqwest",
  "ring",
  "serde",
  "serde_json",
@@ -2971,6 +2973,7 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
+ "serde_urlencoded",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",

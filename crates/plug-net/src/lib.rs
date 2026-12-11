@@ -1,6 +1,7 @@
 //! HTTP transport for the Plug kernel. Use ConnectInfo when serving the router
 //! so local development authentication sees the actual TCP peer.
 mod auth;
+pub use auth::oidc::BrowserOidc;
 mod events;
 mod extension;
 pub use extension::{
@@ -37,6 +38,7 @@ pub struct Config {
     pub rp_id: String,
     pub origin: String,
     pub passkeys: BTreeMap<(SpaceId, String), RegisteredPasskey>,
+    pub browser_oidc: Option<BrowserOidc>,
     /// Additional trusted bearer verifiers (e.g. a configured OIDC issuer).
     /// Their subjects must have graph principal bindings.
     pub bearer_verifiers: Vec<Arc<dyn AuthenticationPlugin>>,
@@ -56,6 +58,7 @@ impl Default for Config {
             rp_id: "localhost".into(),
             origin: "http://localhost:7789".into(),
             passkeys: BTreeMap::new(),
+            browser_oidc: None,
             bearer_verifiers: Vec::new(),
             extra_graph_plugins: Vec::new(),
             extra_authorization_plugins: Vec::new(),
@@ -78,6 +81,8 @@ pub struct Server {
     driver: &'static str,
     web_dir: Option<PathBuf>,
     secure_cookie: bool,
+    origin: String,
+    browser_oidc: Option<BrowserOidc>,
 }
 
 pub type App = Arc<Server>;
@@ -92,7 +97,10 @@ impl Server {
             .iter()
             .map(|(k, v)| (k.clone(), v.actor_id.clone()))
             .collect();
-        let secure_cookie = config.origin.starts_with("https://");
+        let secure_cookie = config
+            .origin
+            .split_once("://")
+            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"));
         let mut extensions = BTreeMap::new();
         for extension in config.plugin_extensions {
             let id = plug_model::PluginId::parse(extension.plugin_id())?;
@@ -113,7 +121,7 @@ impl Server {
                 store.clone(),
                 clock.clone(),
                 config.rp_id,
-                config.origin,
+                config.origin.clone(),
                 config.passkeys,
             )
             .map(Arc::new);
@@ -152,6 +160,8 @@ impl Server {
             driver: config.driver,
             web_dir: config.web_dir,
             secure_cookie,
+            origin: config.origin,
+            browser_oidc: config.browser_oidc,
         });
         for ext in app.catalog.extensions.values() {
             ext.start(app.kernel.clone(), app.stopping.subscribe());
@@ -189,7 +199,14 @@ impl Server {
             .route(
                 "/spaces/{space}/plugins/{plugin_id}/{*path}",
                 get(extension::handle).post(extension::handle),
-            )
+            );
+        let api = if self.browser_oidc.is_some() {
+            api.route("/spaces/{space}/auth/oidc/start", get(auth::oidc::start))
+                .route("/auth/oidc/callback", get(auth::oidc::callback))
+        } else {
+            api
+        };
+        let api = api
             .fallback(|| async { StatusCode::NOT_FOUND })
             .layer(axum::middleware::from_fn(auth::same_origin_write));
         let mut router = Router::new()

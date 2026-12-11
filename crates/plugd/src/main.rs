@@ -1,11 +1,11 @@
 mod extensions;
+mod oidc;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use clap::Parser;
-use jsonwebtoken::{Algorithm, DecodingKey};
 use plug_model::{ActorId, OntologyDocument, SpaceId};
 use plug_net::{Config, Server};
-use plug_plugin_api::{StorageDriver, SystemClock};
-use plug_std::auth::{OidcJwtAuthPlugin, PasskeyPublicKey, RegisteredPasskey};
+use plug_plugin_api::StorageDriver;
+use plug_std::auth::{PasskeyPublicKey, RegisteredPasskey};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -51,7 +51,7 @@ struct Args {
     /// Algorithms are Ed25519 and ES256. Register the subject's graph binding separately.
     #[arg(long, env = "PLUG_PASSKEYS_FILE")]
     passkeys_file: Option<PathBuf>,
-    /// Trusted RS256 issuer JSON with issuer, audience and public_key_pem.
+    /// Trusted OIDC issuer configuration (static PEM or JWKS, optional browser login).
     #[arg(long, env = "PLUG_OIDC_CONFIG")]
     oidc_config: Option<PathBuf>,
     #[command(flatten)]
@@ -91,13 +91,6 @@ fn passkeys(file: &Path) -> Result<BTreeMap<(SpaceId, String), RegisteredPasskey
     }
     Ok(map)
 }
-#[derive(Deserialize)]
-struct Oidc {
-    issuer: String,
-    audience: String,
-    public_key_pem: String,
-}
-
 async fn bootstrap(
     app: &Server,
     space: &str,
@@ -190,15 +183,7 @@ async fn run() -> Result<(), Failure> {
         cfg.passkeys = passkeys(&path)?
     }
     if let Some(path) = args.oidc_config {
-        let p: Oidc = serde_json::from_reader(fs::File::open(path)?)?;
-        let verifier = OidcJwtAuthPlugin::new(
-            &p.issuer,
-            &p.audience,
-            Algorithm::RS256,
-            DecodingKey::from_rsa_pem(p.public_key_pem.as_bytes())?,
-            Arc::new(SystemClock),
-        )?;
-        cfg.bearer_verifiers.push(Arc::new(verifier));
+        oidc::configure(&path, &mut cfg).await?;
     }
     args.extensions.mount(&mut cfg)?;
     // The standard thread policy uses this server's complete read policy chain.

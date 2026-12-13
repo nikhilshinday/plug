@@ -5,7 +5,7 @@ import { isAbsolute, join } from "node:path";
 import { z } from "zod";
 import { runtimeId } from "./address";
 import { principal } from "../shared/rpc";
-import { serverUrl, spaceId } from "../shared/settings";
+import { serverUrl, spaceId, ulid } from "../shared/settings";
 
 const recordSchema = principal.extend({
   paseoAgentId: runtimeId, runtimeHostId: runtimeId.optional(),
@@ -13,6 +13,16 @@ const recordSchema = principal.extend({
   plugServerUrl: serverUrl, spaceId, provisionerTokenFile: z.string().min(1),
 });
 export type AgentRecord = z.infer<typeof recordSchema>;
+const receiptSchema = z.strictObject({ session: z.uuid(), deliveryId: ulid });
+export type QueueReceipt = z.infer<typeof receiptSchema>;
+
+// Bind the receipt to this credential generation without persisting a key or
+// token prefix in the receipt. Delivery IDs identify independent cleanup paths.
+export function receiptKey(r: AgentRecord) {
+  return hash(JSON.stringify([r.plugServerUrl, r.spaceId, r.runtimeHostId, r.paseoAgentId,
+    r.agentNodeId, r.mintedAtMs, r.tokenPrefix]));
+}
+
 export function hash(value: string) {
   return createHash("sha256").update(value).digest("hex");
 }
@@ -70,16 +80,25 @@ export class AgentStore {
     }
   }
 
-  async records() {
-    const result: AgentRecord[] = [];
+  async scan() {
+    const records: AgentRecord[] = [];
+    const receipts = new Map<string, QueueReceipt>();
     try {
       await this.checkDirectory();
       for (const file of await readdir(this.directory)) {
-        if (!/^[a-f0-9]{64}\.json$/.test(file)) continue;
+        const queued = /^([a-f0-9]{64})\.([0-9A-Z]{26})\.queued$/.exec(file);
+        if (!queued && !/^[a-f0-9]{64}\.json$/.test(file)) continue;
         try {
           const path = join(this.directory, file);
-          const record = recordSchema.parse(JSON.parse(await privateFile(path)));
-          if (path === this.statePath(record.paseoAgentId)) result.push(record);
+          const data = JSON.parse(await privateFile(path));
+          if (queued) {
+            // Recover at most one receipt per binding per pass.
+            const receipt = receiptSchema.parse(data);
+            if (receipt.deliveryId === queued[2]) receipts.set(queued[1], receipt);
+          } else {
+            const record = recordSchema.parse(data);
+            if (path === this.statePath(record.paseoAgentId)) records.push(record);
+          }
         } catch {
           // A concurrent close or a corrupt file must not block other agents.
         }
@@ -87,7 +106,32 @@ export class AgentStore {
     } catch (error) {
       if (!missing(error)) throw error;
     }
-    return result;
+    return { records, receipts };
+  }
+
+  private receiptPath(record: AgentRecord, deliveryId: string) {
+    return join(this.directory, receiptKey(record) + "." + ulid.parse(deliveryId) + ".queued");
+  }
+
+  async saveReceipt(record: AgentRecord, receipt: QueueReceipt) {
+    await this.checkDirectory();
+    await writePrivate(this.receiptPath(record, receipt.deliveryId), JSON.stringify(receiptSchema.parse(receipt)));
+  }
+
+  async clearReceipt(record: AgentRecord, deliveryId: string) {
+    await this.checkDirectory();
+    await rm(this.receiptPath(record, deliveryId), { force: true });
+  }
+
+  async discardReceipts(record: AgentRecord) {
+    await this.checkDirectory();
+    const prefix = receiptKey(record) + ".";
+    for (const file of await readdir(this.directory)) {
+      if (file.startsWith(prefix) && file.endsWith(".queued")) {
+        const id = ulid.safeParse(file.slice(prefix.length, -".queued".length));
+        if (id.success) await this.clearReceipt(record, id.data);
+      }
+    }
   }
 
   async save(record: AgentRecord) {

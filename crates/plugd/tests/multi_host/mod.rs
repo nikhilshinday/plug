@@ -191,8 +191,15 @@ async fn same_runtime_id_routes_only_to_its_host_and_claim_survives_restart() {
     );
     f._daemon.kill().await.unwrap();
     (f._daemon, f.base) = launch(tmp.path(), &args).await;
+    // An invalid receipt must not take a fresh lease after server restart.
+    assert_eq!(
+        poll(&clients[0], &f.base, "forge", "unrelated", Some(id))
+            .await
+            .status(),
+        403
+    );
     assert!(
-        result(poll(&clients[0], &f.base, "forge", "first", None).await)
+        result(poll(&clients[0], &f.base, "forge", "replacement", None).await)
             .await
             .is_null()
     );
@@ -206,6 +213,18 @@ async fn same_runtime_id_routes_only_to_its_host_and_claim_survives_restart() {
                 .is_null()
         );
     }
+    // Confirming the old session's claim cannot evict the new agent.
+    assert!(
+        result(poll(&clients[0], &f.base, "forge", "replacement", None).await)
+            .await
+            .is_null()
+    );
+    assert_eq!(
+        poll(&clients[0], &f.base, "forge", "first", None)
+            .await
+            .status(),
+        403
+    );
     let rows = f.rpc("plugin.query", audit).await;
     assert_eq!(rows["deliveries"][0]["status"], "queued_in_sink");
     let inbox = f

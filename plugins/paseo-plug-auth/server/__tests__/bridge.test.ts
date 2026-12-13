@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -37,7 +37,7 @@ async function setup(t: TestContext) {
     queue: async (...args) => { sent.push(args); },
   };
   const bridge = new Bridge(store, async () => config, runtime);
-  return { bridge, config, runtime, record, sent, store };
+  return { bridge, config, runtime, record, sent, store, root };
 }
 
 test("a dropped receipt retries only the receipt, always with the current agent credential", async t => {
@@ -63,6 +63,75 @@ test("a dropped receipt retries only the receipt, always with the current agent 
   assert.match(sent[0][2], /Reference: task-2/);
   assert.match(sent[0][2], /Reply in Plug \(thread\): thread-1/);
   assert.doesNotMatch(sent[0][2], /sensitive|fixture|other/);
+});
+
+test("a restarted bridge confirms local acceptance even after the agent goes offline", async t => {
+  const { bridge, config, runtime, root, sent } = await setup(t);
+  const calls: { session: string; queued?: string }[] = [];
+  t.mock.method(console, "warn", () => {});
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    calls.push(JSON.parse(init.body as string));
+    if (calls.length === 2) throw new Error("connection lost before receipt arrived");
+    return Response.json({ delivery: calls.length === 1 ? notice : null });
+  });
+  await bridge.tick();
+  const files = (await readdir(root)).filter(f => f.endsWith(".queued"));
+  assert.equal(files.length, 1);
+  const path = join(root, files[0]);
+  assert.equal((await stat(path)).mode & 0o777, 0o600);
+  assert.deepEqual(JSON.parse(await readFile(path, "utf8")), {
+    session: calls[0].session, deliveryId: notice.delivery_id,
+  });
+  const next = new Bridge(new AgentStore(root), async () => config, { ...runtime, agents: async () => new Map() });
+  await next.tick();
+  await next.tick();
+  assert.deepEqual(calls.map(r => r.queued), [undefined, notice.delivery_id, notice.delivery_id]);
+  assert.equal(calls[2].session, calls[0].session);
+  assert.equal(sent.length, 1);
+  await assert.rejects(readFile(path), { code: "ENOENT" });
+});
+
+test("a replacement credential cannot report a previous credential's queue receipt", async t => {
+  const { bridge, config, runtime, root, record, sent, store } = await setup(t);
+  const reports: (string | undefined)[] = [];
+  t.mock.method(console, "warn", () => {});
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    reports.push(JSON.parse(init.body as string).queued);
+    if (reports.length === 2) throw new Error("network error");
+    return Response.json({ delivery: reports.length === 1 ? notice : null });
+  });
+  await bridge.tick();
+  await store.save({ ...record, tokenPrefix: "replacement" });
+  await store.saveToken("exact", "replacement.fixture");
+  await new Bridge(new AgentStore(root), async () => config, runtime).tick();
+  assert.deepEqual(reports, [undefined, notice.delivery_id, undefined]);
+  assert.equal(sent.length, 1);
+});
+
+test("an ambiguous local send never creates a positive receipt", async t => {
+  const { bridge, runtime, root } = await setup(t);
+  runtime.queue = async () => { throw new Error("local CLI timeout"); };
+  t.mock.method(console, "warn", () => {});
+  const request = t.mock.method(globalThis, "fetch", async () => Response.json({ delivery: notice }));
+  await bridge.tick();
+  assert.equal(request.mock.callCount(), 1);
+  assert.ok(!(await readdir(root)).some(f => f.endsWith(".queued")));
+});
+
+test("local disk and network errors still allow receipt-only retry in memory", async t => {
+  const { bridge, sent, store } = await setup(t);
+  t.mock.method(console, "warn", () => {});
+  t.mock.method(store, "saveReceipt", async () => { throw new Error("out of space"); });
+  const attempts: (string | undefined)[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    attempts.push(JSON.parse(init.body as string).queued);
+    if (attempts.length === 2) throw new Error("lost connection");
+    return Response.json({ delivery: attempts.length === 1 ? notice : null });
+  });
+  await bridge.tick();
+  await bridge.tick();
+  assert.deepEqual(attempts, [undefined, notice.delivery_id, notice.delivery_id]);
+  assert.equal(sent.length, 1);
 });
 
 test("do not poll disabled, legacy, foreign, stale, expired, unbound or misconfigured routes", async t => {

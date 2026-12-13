@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
@@ -11,8 +11,9 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { settingsSchema } from "../../shared/settings";
 import { Bridge } from "../bridge";
 import { PlugBroker } from "../plugBroker";
+import { AgentStore } from "../state";
 
-test("the addressed host alone queues a project discussion and Plug records acceptance", { timeout: 30000 }, async t => {
+test("only the addressed host queues a discussion and its restarted bridge confirms acceptance", { timeout: 30000 }, async t => {
   const root = await mkdtemp(join(tmpdir(), "plug-bridge-test-"));
   const key = join(root, "admin");
   const spaceId = "bridge-test";
@@ -61,11 +62,11 @@ test("the addressed host alone queues a project discussion and Plug records acce
     const principal = await broker.provisionAgentPrincipal(input);
     assert.ok(principal);
     assert.equal((await broker.provisionAgentPrincipal(input))?.agentNodeId, principal.agentNodeId);
-    const bridge = new Bridge(broker.store, async () => config, {
+    const restart = () => new Bridge(new AgentStore(join(root, host)), async () => config, {
       hostId: async () => host, agents: async () => new Map([["same-agent", "working"]]),
       queue: async (target, id, prompt) => { messages.push({ host: target, id, prompt }); },
     });
-    return { principal, bridge, broker };
+    return { principal, bridge: restart(), restart, broker };
   }
   const forge = await provision("forge");
   const laptop = await provision("laptop");
@@ -83,8 +84,24 @@ test("the addressed host alone queues a project discussion and Plug records acce
   assert.equal((await audit())?.reason, "bridge_pending");
   await laptop.bridge.tick();
   assert.equal(messages.length, 0);
+  // Drop just the confirmation before the server sees it. Restart with a
+  // fresh store and session, and recover from the private receipt alone.
+  const realFetch = globalThis.fetch;
+  const lost = t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    if (url.endsWith("/bridge/poll") && JSON.parse(init.body as string).queued) {
+      throw new Error("confirmation not sent");
+    }
+    return realFetch(url, init);
+  });
+  const warn = t.mock.method(console, "warn", () => {});
   await forge.bridge.tick();
-  await forge.bridge.tick();
+  lost.mock.restore();
+  warn.mock.restore();
+  assert.equal((await audit()).reason, "bridge_indeterminate");
+  const receiptFiles = async () => (await readdir(join(root, "forge"))).filter(f => f.endsWith(".queued"));
+  assert.equal((await receiptFiles()).length, 1);
+  await forge.restart().tick();
+  assert.equal((await receiptFiles()).length, 0);
   assert.equal(messages.length, 1);
   assert.equal(messages[0].host, "forge");
   assert.equal(messages[0].id, "same-agent");

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { nodeId, spaceId, ulid, type Settings } from "../shared/settings";
 import type { Presence, Runtime } from "./localPaseo";
-import { AgentStore, privateFile, type AgentRecord } from "./state";
+import { AgentStore, privateFile, receiptKey, type AgentRecord, type QueueReceipt } from "./state";
 
 // Match the reference-only notification rendered by plug.agents. Never relay
 // arbitrary response text, node bodies, credentials or a server-selected agent.
@@ -31,7 +31,7 @@ function active(record: AgentRecord, settings: Settings) {
 
 export class Bridge {
   private readonly session = randomUUID();
-  private readonly receipts = new Map<string, string>();
+  private readonly unsaved = new Map<string, QueueReceipt>();
   private running?: Promise<void>;
   private stopped = false;
 
@@ -59,9 +59,10 @@ export class Bridge {
   async tick() {
     const config = await this.settings();
     if (!config.enabled || this.stopped) return;
-    const records = (await this.store.records()).filter(r => active(r, config));
-    const keys = new Set(records.map(r => r.tokenPrefix));
-    for (const key of this.receipts.keys()) if (!keys.has(key)) this.receipts.delete(key);
+    const { records: all, receipts } = await this.store.scan();
+    const records = all.filter(r => active(r, config));
+    const keys = new Set(records.map(receiptKey));
+    for (const key of this.unsaved.keys()) if (!keys.has(key)) this.unsaved.delete(key);
     if (!records.length) return;
     const host = await this.runtime.hostId();
     const local = records.filter(r => r.runtimeHostId === host);
@@ -73,8 +74,10 @@ export class Bridge {
         const record = local.pop();
         if (!record) return;
         const presence = agents.get(record.paseoAgentId);
-        if (!presence) continue;
-        try { await this.poll(record, presence); }
+        const key = receiptKey(record);
+        const previous = this.unsaved.get(key) ?? receipts.get(key);
+        if (!presence && !previous) continue;
+        try { await this.poll(record, presence, previous); }
         catch { failures++; } // Never log upstream, filesystem or CLI error details.
       }
     };
@@ -82,12 +85,12 @@ export class Bridge {
     if (failures) console.warn("Plug bridge could not complete " + failures + " agent polls.");
   }
 
-  private async poll(record: AgentRecord, presence: Presence) {
+  private async poll(record: AgentRecord, presence?: Presence, previous?: QueueReceipt) {
     const { runtimeHostId: host, paseoAgentId: agent, tokenPrefix: prefix } = record;
     if (!host || !prefix) return;
     const url = record.plugServerUrl.replace(/\/+$/, "") + "/v1/spaces/" + record.spaceId +
       "/plugins/plug.subscriptions/bridge/poll";
-    const request = async (queued?: string) => {
+    const request = async (receipt?: QueueReceipt) => {
       const token = (await privateFile(this.store.tokenPath(agent))).trim();
       if (!token.startsWith(prefix + ".") || !/^[A-Za-z0-9._~+/-]+=*$/.test(token)) {
         throw new Error("Invalid agent credential.");
@@ -97,20 +100,20 @@ export class Bridge {
         headers: { "Content-Type": "application/json", "Plug-RPC": "1", Authorization: "Bearer " + token },
         body: JSON.stringify({
           sink: "agent", target: { provider: "paseo", host_id: host, runtime_agent_id: agent },
-          session: this.session, presence, queued,
+          session: receipt?.session ?? this.session, presence: presence ?? "offline", queued: receipt?.deliveryId,
         }),
       });
       if (!result.ok) throw new Error("Bridge poll failed.");
       return response.parse(await result.json()).delivery;
     };
-    // A lost receipt response retries only the receipt. Plug durably claims
-    // before returning a notice, so even a process restart cannot resend it.
-    const previous = this.receipts.get(prefix);
-    if (previous) {
-      await request(previous);
-      this.receipts.delete(prefix);
-      return;
-    }
+    // An old session is valid only for its original queue confirmation.
+    const confirm = async (receipt: QueueReceipt) => {
+      await request(receipt);
+      this.unsaved.delete(receiptKey(record));
+      await this.store.clearReceipt(record, receipt.deliveryId);
+    };
+    if (previous) return confirm(previous);
+    if (!presence) return;
     const n = await request();
     if (!n || n.space_id !== record.spaceId || this.stopped) return;
     const current = await this.store.load(agent);
@@ -119,8 +122,11 @@ export class Bridge {
         current.plugServerUrl !== record.plugServerUrl || current.spaceId !== record.spaceId ||
         this.stopped) return;
     await this.runtime.queue(host, agent, prompt(n));
-    this.receipts.set(prefix, n.delivery_id);
-    await request(n.delivery_id);
-    this.receipts.delete(prefix);
+    const receipt = { session: this.session, deliveryId: n.delivery_id };
+    // A local write failure must not prevent immediate confirmation. Retain
+    // the receipt in memory if the filesystem and network both fail.
+    try { await this.store.saveReceipt(record, receipt); }
+    catch { this.unsaved.set(receiptKey(record), receipt); }
+    await confirm(receipt);
   }
 }

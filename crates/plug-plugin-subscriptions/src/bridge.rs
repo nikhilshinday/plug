@@ -67,14 +67,18 @@ impl SubscriptionsPlugin {
         if target != poll.target {
             return Err(denied());
         }
-        sink.heartbeat(
-            c.space_id,
-            own,
-            &target,
-            &poll.session,
-            poll.presence.clone(),
-        )
-        .map_err(|_| denied())?;
+        // A receipt attests to an earlier claim. It cannot acquire or refresh
+        // a presence lease, even when replayed after a daemon restart.
+        if poll.queued.is_none() {
+            sink.heartbeat(
+                c.space_id,
+                own,
+                &target,
+                &poll.session,
+                poll.presence.clone(),
+            )
+            .map_err(|_| denied())?;
+        }
         drop(view);
 
         let raw = c.kernel.storage().snapshot(c.space_id).await?;
@@ -92,8 +96,8 @@ impl SubscriptionsPlugin {
                 && b.bridge.as_ref().is_some_and(|r| r.target == target)
         };
         if let Some(id) = poll.queued {
-            let Some(b) = state.batches.get_mut(&id) else {
-                // The subscriber may already have acknowledged and removed it.
+            let Some(b) = state.batches.get_mut(&id).filter(|b| b.expires > now) else {
+                // An acknowledged or expired batch has no receipt left to update.
                 return Ok(empty);
             };
             if !eligible(b) {

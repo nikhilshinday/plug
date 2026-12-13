@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { chmod, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -329,4 +330,19 @@ test("a legacy record stays local and another daemon cannot take over that princ
   const fresh = await laptop.provisionAgentPrincipal(worker);
   assert.notEqual(fresh?.agentNodeId, old.agentNodeId);
   assert.equal(plug.nodes.get(old.agentNodeId)?.fields.paseo_agent_id, "child");
+});
+
+test("retiring a key clears only that agent's pending queue confirmations", async t => {
+  const { broker, directory } = await fixture(t);
+  await broker.provisionAgentPrincipal(worker);
+  await broker.provisionAgentPrincipal({ ...worker, paseoAgentId: "sibling" });
+  for (const id of ["child", "sibling"]) {
+    const record = await broker.store.load(id);
+    assert.ok(record);
+    await broker.store.saveReceipt(record, { deliveryId: "01J00000000000000000000004", session: randomUUID() });
+  }
+  await broker.revokeAgentPrincipal("child");
+  assert.equal((await readdir(directory)).filter(f => f.endsWith(".queued")).length, 1);
+  await broker.revokeAgentPrincipal("sibling");
+  assert.deepEqual(await readdir(directory), []);
 });

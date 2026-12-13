@@ -82,6 +82,7 @@ export class PlugBroker {
       // principal before that key expires could make the untracked key usable.
       throw new Error("Mint outcome unknown. Principal disabled until the recorded key expiry.");
     }
+    if (record.runtimeHostId) await this.store.discardReceipts(record);
     await this.store.removeRecord(record.paseoAgentId);
   }
 

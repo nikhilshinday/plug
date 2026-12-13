@@ -17,6 +17,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "esbuild index.server.ts --bundle --platform=node --packages=external --format=esm --outfile=dist/index.server.mjs && esbuild index.client.tsx --bundle --platform=neutral --packages=external --format=esm --outfile=dist/index.client.mjs",
+    "test:bridge": "tsx --test server/__tests__/bridge.integration.ts",
     "test": "tsx --test server/__tests__/*.test.ts"
   },
   "devDependencies": {

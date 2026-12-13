@@ -1,5 +1,6 @@
 //! Expression-based subscriptions and durable reference deliveries.
 mod audit;
+mod bridge;
 mod evaluate;
 mod extension;
 mod identity;
@@ -42,6 +43,7 @@ async fn ontology(r: &dyn StorageReader) -> Result<Arc<OntologyDocument>, ApiErr
         .await?
         .ok_or_else(|| invalid("missing ontology"))
 }
+use bridge::BridgeDelivery;
 use plug_capability_api::notify::{
     DeliveryOutcome, DeliveryRequest, Notification, NotificationSink, ReplyTarget,
 };

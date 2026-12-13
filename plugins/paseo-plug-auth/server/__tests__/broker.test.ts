@@ -21,7 +21,7 @@ async function fixture(t: TestContext) {
   await writeFile(provisionerTokenFile, plug.provisioner, { mode: 0o600 });
   const config = settingsSchema.parse({ enabled: true, plugServerUrl: plug.url, provisionerTokenFile, defaultHumanSponsorNodeId: sponsor });
   const directory = join(root, "plug-auth");
-  const reload = () => new PlugBroker(directory, async () => config);
+  const reload = () => new PlugBroker(directory, async () => config, async () => "forge");
   return { root, directory, plug, config, reload, broker: reload() };
 }
 
@@ -30,7 +30,7 @@ test("root provisioning binds actor, caveats, human sponsor and project; only th
   const status = await broker.provisionAgentPrincipal(worker);
   assert.ok(status);
   const n = plug.nodes.get(status.agentNodeId)!;
-  assert.deepEqual(n.fields, { name: worker.name, role: "worker", paseo_agent_id: "child", active: true, provider: "codex", model: "astra" });
+  assert.deepEqual(n.fields, { name: worker.name, role: "worker", paseo_agent_id: "forge/child", active: true, provider: "codex", model: "astra" });
   assert.deepEqual(plug.edges.map(e => [e.from, e.kind, e.to.value, e.props]), [
     [n.id, "delegated_by", sponsor, {}], [n.id, "assigned_to", project, { role: "worker" }],
   ]);
@@ -38,7 +38,7 @@ test("root provisioning binds actor, caveats, human sponsor and project; only th
   const raw = (await readFile(tokenPath, "utf8")).trim();
   const prefix = raw.split(".")[0];
   const key = plug.keys.get(prefix)!;
-  assert.equal(key.actor_id, "paseo:child");
+  assert.equal(key.actor_id, "paseo:forge/child");
   assert.equal(key.principal_node_id, n.id);
   assert.deepEqual(key.caveats.allowed_spaces, ["buildbetter-eng"]);
   assert.equal(key.caveats.expires_at_ms, status.expiresAtMs);
@@ -200,6 +200,7 @@ test("Paseo registrations deliver and rotate launch credentials, expose status o
   assert.deepEqual([...handlers.keys()].sort(), Object.values(plugAuth).map(rpc => rpc.name).sort());
   const agent = { id: "child", title: "Worker", model: "astra", provider: "codex", labels: {}, workspaceId: "ws", parentAgentId: null };
   const context = { paseo: {
+    hosts: { list: async () => ({ self: { serverId: "forge" } }) },
     agents: { ref: () => ({ refresh: async () => ({ agent }) }) },
     workspaces: { ref: () => ({ refresh: async () => ({ projectId: "paseo-project", metadata: { "plug.projectId": project } }) }) },
   } };
@@ -219,6 +220,7 @@ test("Paseo registrations deliver and rotate launch credentials, expose status o
   const status = await handlers.get(plugAuth.getStatus.name)!(arg, context);
   assert.equal(plug.nodes.get(status.agentNodeId)?.fields.model, "astra");
   assert.equal(status.projectId, project);
+  assert.equal(status.runtimeHostId, "forge");
   assert.deepEqual(JSON.parse((await launch.tools[0].execute({}, { agent })).text), status);
   await handlers.get(plugAuth.setAgentRole.name)!({ ...arg, role: "reviewer" }, context);
   const before = await readFile(launch.env.PLUG_TOKEN_FILE, "utf8");
@@ -273,6 +275,58 @@ test("an open cancelled during mint revokes the returned prefix and removes stat
   plug.events.onMint = () => controller.abort();
   await assert.rejects(broker.provisionAgentPrincipal(worker, { signal: controller.signal }), /cancelled/);
   assert.equal(plug.keys.size, 0);
-  assert.equal([...plug.nodes.values()].find(n => n.fields.paseo_agent_id === "child")?.fields.active, false);
+  assert.equal([...plug.nodes.values()].find(n => n.fields.paseo_agent_id === "forge/child")?.fields.active, false);
   assert.deepEqual(await readdir(directory), []);
+});
+
+test("host scopes actor, parent, key rotation and revocation even with identical runtime IDs", async t => {
+  const { broker: forge, config, plug, root, directory } = await fixture(t);
+  const laptop = new PlugBroker(join(root, "laptop"), async () => config, async () => "laptop");
+  const parent = { paseoAgentId: "root", name: "Parent" };
+  const child = { ...worker, parentPaseoAgentId: "root" };
+  const forgeParent = await forge.provisionAgentPrincipal(parent);
+  const a = await forge.provisionAgentPrincipal(child);
+  const b = await laptop.provisionAgentPrincipal(child);
+  assert.ok(a && b);
+  assert.notEqual(a.agentNodeId, b.agentNodeId);
+  assert.equal(a.delegatedBy.nodeId, forgeParent?.agentNodeId);
+  assert.equal(b.delegatedBy.nodeId, sponsor);
+  const laptopParent = await laptop.provisionAgentPrincipal(parent);
+  assert.equal((await laptop.provisionAgentPrincipal(child))?.delegatedBy.nodeId, laptopParent?.agentNodeId);
+  const copied = new PlugBroker(directory, async () => config, async () => "laptop");
+  await assert.rejects(copied.provisionAgentPrincipal(child), /another Paseo host/);
+  await assert.rejects(copied.revokeAgentPrincipal("child"), /another Paseo host/);
+  assert.equal(plug.keys.size, 4);
+  await laptop.revokeAgentPrincipal("child");
+  assert.equal(plug.nodes.get(b.agentNodeId)?.fields.active, false);
+  assert.equal(plug.nodes.get(a.agentNodeId)?.fields.active, true);
+  assert.equal((await forge.provisionAgentPrincipal(child))?.mintedAtMs, a.mintedAtMs);
+});
+
+test("unsupported servers and invalid addresses fail before mint or graph writes", async t => {
+  const { broker, plug } = await fixture(t);
+  for (const id of ["bad/host", "--flag", "not an id", ""]) {
+    await assert.rejects(broker.provisionAgentPrincipal(worker, { resolveHost: async () => id }));
+    await assert.rejects(broker.provisionAgentPrincipal({ ...worker, paseoAgentId: id }));
+  }
+  assert.equal(plug.calls.length, 0);
+  plug.faults.noBridge = true;
+  await assert.rejects(broker.provisionAgentPrincipal(worker), /plugin.query/);
+  assert.equal(plug.keys.size, 0);
+  assert.equal(plug.ledger.size, 0);
+});
+
+test("a legacy record stays local and another daemon cannot take over that principal", async t => {
+  const { broker, config, plug, root } = await fixture(t);
+  const old = (await broker.provisionAgentPrincipal(worker))!;
+  const record = (await broker.store.load(worker.paseoAgentId))!;
+  plug.nodes.get(old.agentNodeId)!.fields.paseo_agent_id = worker.paseoAgentId;
+  await broker.store.save({ ...record, runtimeHostId: undefined });
+  plug.faults.noBridge = true;
+  assert.equal((await broker.provisionAgentPrincipal(worker))?.agentNodeId, old.agentNodeId);
+  plug.faults.noBridge = false;
+  const laptop = new PlugBroker(join(root, "laptop"), async () => config, async () => "laptop");
+  const fresh = await laptop.provisionAgentPrincipal(worker);
+  assert.notEqual(fresh?.agentNodeId, old.agentNodeId);
+  assert.equal(plug.nodes.get(old.agentNodeId)?.fields.paseo_agent_id, "child");
 });

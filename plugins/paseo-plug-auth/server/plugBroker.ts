@@ -1,3 +1,4 @@
+import { address, runtimeId } from "./address";
 import { principal, type Principal } from "../shared/rpc";
 import { nodeId, type Role, type Settings } from "../shared/settings";
 import { existingRole, readDelegation, reconcileGraph, type AgentInput } from "./graph";
@@ -14,6 +15,7 @@ const actions: Record<Role, string[]> = {
 };
 
 interface Options {
+  resolveHost?: () => Promise<string>;
   force?: boolean;
   automatic?: boolean;
   signal?: AbortSignal;
@@ -26,7 +28,7 @@ export class PlugBroker {
   readonly store: AgentStore;
   private readonly pending = new Map<string, Promise<unknown>>();
 
-  constructor(directory: string, private readonly settings: () => Promise<Settings>) {
+  constructor(directory: string, private readonly settings: () => Promise<Settings>, private readonly localHost: () => Promise<string>) {
     this.store = new AgentStore(directory);
   }
 
@@ -56,14 +58,14 @@ export class PlugBroker {
     const node = await rpc.getNode(record.agentNodeId);
     this.checkIdentity(record, node);
     if (node.fields.active !== false) {
-      await rpc.apply(record.paseoAgentId, [
+      await rpc.apply(address(record.paseoAgentId, record.runtimeHostId), [
         { op: "patch_node", target: node.id, fields: { active: false } },
       ], node.rev);
     }
   }
 
   private checkIdentity(record: AgentRecord, node: Awaited<ReturnType<PlugRpc["getNode"]>>) {
-    if (node.id !== record.agentNodeId || node.node_type !== "agent" || node.fields.paseo_agent_id !== record.paseoAgentId) {
+    if (node.id !== record.agentNodeId || node.node_type !== "agent" || node.fields.paseo_agent_id !== address(record.paseoAgentId, record.runtimeHostId)) {
       throw new Error("Stored Plug principal no longer matches this Paseo agent.");
     }
   }
@@ -91,10 +93,17 @@ export class PlugBroker {
     return record;
   }
 
-  revokeAgentPrincipal(id: string) {
+  private checkHost(record: AgentRecord, host: string) {
+    if (record.runtimeHostId !== undefined && record.runtimeHostId !== host) {
+      throw new Error("Stored Plug principal belongs to another Paseo host.");
+    }
+  }
+
+  revokeAgentPrincipal(id: string, resolveHost = this.localHost) {
     return this.ordered(id, async () => {
       const record = await this.store.load(id);
       if (!record) return null;
+      if (record.runtimeHostId) this.checkHost(record, await resolveHost());
       // Use the original server/space even if the operator edited the defaults.
       await this.retire(record, await PlugRpc.connect(await this.connectionFor(record)));
       return null;
@@ -115,10 +124,16 @@ export class PlugBroker {
       if (record && (config.plugServerUrl !== record.plugServerUrl || config.spaceId !== record.spaceId)) {
         throw new Error("Revoke the existing credential before switching its Plug server or space.");
       }
-      const input = { ...initial, ...await options.resolve?.() };
+      const host = runtimeId.parse(await (options.resolveHost ?? this.localHost)());
+      if (record) this.checkHost(record, host);
+      // Never silently rebind a pre-bridge credential or adopt another host's local agent.
+      const runtimeHostId = record ? record.runtimeHostId : host;
+      const qualified = address(id, runtimeHostId);
+      const input = { ...initial, ...await options.resolve?.(), paseoAgentId: id };
       if (input.projectId) nodeId.parse(input.projectId);
       const rpc = await PlugRpc.connect(config);
-      const node = record ? await rpc.getNode(record.agentNodeId) : await rpc.findAgent(id);
+      if (runtimeHostId) await rpc.requireBridge();
+      const node = record ? await rpc.getNode(record.agentNodeId) : await rpc.findAgent(qualified);
       if (record && node) this.checkIdentity(record, node);
       const role = input.role ?? record?.role ?? existingRole(node) ?? config.defaultAgentRole;
       const projectId = input.projectId ?? record?.projectId ?? null;
@@ -132,7 +147,7 @@ export class PlugBroker {
         if (node) Object.assign(node, await rpc.getNode(node.id));
       }
       if (options.signal?.aborted) throw new Error("Paseo cancelled the agent launch.");
-      const graph = await reconcileGraph(rpc, { ...input, projectId }, config, node, role);
+      const graph = await reconcileGraph(rpc, { ...input, projectId }, config, node, role, runtimeHostId);
       if (record) {
         const updated = { ...record, ...graph, projectId, provisionerTokenFile: config.provisionerTokenFile };
         await this.store.save(updated);
@@ -143,13 +158,13 @@ export class PlugBroker {
       const mintedAtMs = Date.now();
       const expiresAtMs = mintedAtMs + Math.ceil(config.tokenTtlHours * 3_600_000);
       let next: AgentRecord = {
-        paseoAgentId: id, ...graph, role, projectId, mintedAtMs, expiresAtMs,
+        paseoAgentId: id, runtimeHostId, ...graph, role, projectId, mintedAtMs, expiresAtMs,
         phase: "minting", tokenPrefix: null, plugServerUrl: config.plugServerUrl,
         spaceId: config.spaceId, provisionerTokenFile: config.provisionerTokenFile,
       };
       await this.store.save(next);
       try {
-        const key = await rpc.mint(id, graph.agentNodeId, {
+        const key = await rpc.mint(qualified, graph.agentNodeId, {
           allowed_spaces: [config.spaceId], allowed_actions: actions[role], expires_at_ms: expiresAtMs,
         });
         next = { ...next, tokenPrefix: key.prefix };

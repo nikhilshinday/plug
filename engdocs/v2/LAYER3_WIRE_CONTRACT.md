@@ -98,6 +98,27 @@ The space ontology can declare shell layout and graph addressing in JSON. See [S
 
 ---
 
+### 1.7 Outbound agent bridges
+
+Use `plugin.query` with `plugin_id: "plug.subscriptions"`, `name: "bridge"` and empty parameters to check for protocol 1 and the `agent` sink before provisioning a qualified principal. A missing extension or unsupported version prevents new provisioning.
+
+The binding field configured by `plug.agents` accepts either a local runtime ID or `host_id/runtime_agent_id`. Each component matches `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`. Provider, space and principal are resolved by Plug. Host-qualified routes never enter the local adapter. Presence and directory rows include `host_id` for qualified routes. Providers visible only through those bindings advertise `bridge_only: true`.
+
+The bridge sends an authenticated `POST /v1/spaces/{space}/plugins/plug.subscriptions/bridge/poll` with the subscriber's API key, `Plug-RPC: 1` and a JSON body.
+
+```json
+{
+  "sink": "agent",
+  "target": {"provider": "paseo", "host_id": "host-a", "runtime_agent_id": "worker-1"},
+  "session": "unique-bridge-process-id",
+  "presence": "idle"
+}
+```
+
+A matching poll renews a 30-second in-memory lease per space and target on the serving daemon. A competing session or mismatched principal receives 403. An idle, working or starting recipient may receive one reference notification in `delivery`. The field is null when no item is available. A revision conflict returns 409 and the bridge can poll again. Each claim requires the original credential, current route, visibility and subscription caveats. The server commits the claim before returning a notification.
+
+After local acceptance, repeat the same poll with a `queued` field containing the delivery ID. The response contains no new work. Only that claim's session may record acceptance. Retrying a receipt is safe. The delivery audit distinguishes `bridge_pending` and `bridge_indeterminate` as reasons under `waiting`. An unconfirmed handoff remains in the inbox without automatic resend, including after a restart. Queue acceptance yields `queued_in_sink`. The existing subscriber acknowledgement and graph reply remain separate.
+
 ## 2. Sandboxed Surface Bridge Protocol (`postMessage`)
 
 Custom `bundle` `_surface`s run inside `<iframe sandbox="allow-scripts">` (opaque origin, no `allow-same-origin`). They talk to the host shell solely via `window.parent.postMessage`:

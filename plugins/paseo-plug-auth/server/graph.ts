@@ -1,3 +1,4 @@
+import { address } from "./address";
 import { role as roleSchema, type Role, type Settings } from "../shared/settings";
 import type { DelegationChain, Principal } from "../shared/rpc";
 import { PlugRpc, type GraphNode, type Op } from "./plugRpc";
@@ -13,10 +14,11 @@ export interface AgentInput {
 }
 
 export async function reconcileGraph(
-  rpc: PlugRpc, input: AgentInput, config: Settings, node: GraphNode | null, role: Role,
+  rpc: PlugRpc, input: AgentInput, config: Settings, node: GraphNode | null, role: Role, host?: string,
 ) {
   const { paseoAgentId, parentPaseoAgentId, projectId } = input;
-  const parent = parentPaseoAgentId ? await rpc.findAgent(parentPaseoAgentId) : null;
+  const qualified = address(paseoAgentId, host);
+  const parent = parentPaseoAgentId ? await rpc.findAgent(address(parentPaseoAgentId, host)) : null;
   const delegatedBy: Principal["delegatedBy"] = parent && parent.fields.active === true
     ? { kind: "agent", nodeId: parent.id }
     : { kind: "human", nodeId: config.defaultHumanSponsorNodeId };
@@ -28,7 +30,7 @@ export async function reconcileGraph(
   }
   const from = node?.id ?? "$agent";
   const fields = {
-    name: input.name, role, paseo_agent_id: paseoAgentId, active: true,
+    name: input.name, role, paseo_agent_id: qualified, active: true,
     ...(input.provider && { provider: input.provider }), ...(input.model && { model: input.model }),
   };
   const ops: Op[] = [];
@@ -55,7 +57,7 @@ export async function reconcileGraph(
   }
   let agentNodeId = node?.id;
   if (ops.length) {
-    const commit = await rpc.apply(paseoAgentId, ops, [node?.rev, edges.map(edge => edge.rev).sort((a, b) => a - b)]);
+    const commit = await rpc.apply(qualified, ops, [node?.rev, edges.map(edge => edge.rev).sort((a, b) => a - b)]);
     agentNodeId ??= commit.results.find(result => result.temp_key === "$agent")?.node_id ?? undefined;
   }
   if (!agentNodeId) throw new Error("Plug did not return the created agent node.");

@@ -1,3 +1,4 @@
+use crate::agents::{BridgeSessionId, BridgeTarget, Presence};
 use async_trait::async_trait;
 use plug_model::{NodeId, SpaceId};
 use plug_plugin_api::StorageReader;
@@ -117,6 +118,25 @@ pub trait NotificationSink: Send + Sync {
         _subscriber: NodeId,
     ) -> Result<Option<bool>, DeliveryError> {
         Ok(None)
+    }
+    /// A host-qualified recipient is pulled by the authorized owner. Never also push it.
+    async fn bridge_target(
+        &self,
+        _reader: &dyn StorageReader,
+        _subscriber: NodeId,
+    ) -> Result<Option<BridgeTarget>, DeliveryError> {
+        Ok(None)
+    }
+    /// Called only after matching an authenticated subscriber to its current target.
+    fn heartbeat(
+        &self,
+        _space: &SpaceId,
+        _subscriber: NodeId,
+        _target: &BridgeTarget,
+        _session: &BridgeSessionId,
+        _presence: Presence,
+    ) -> Result<(), DeliveryError> {
+        Err(DeliveryError::Rejected)
     }
     async fn deliver(&self, req: &DeliveryRequest<'_>) -> Result<DeliveryOutcome, DeliveryError>;
 }

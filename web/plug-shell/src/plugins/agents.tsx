@@ -11,16 +11,23 @@ import { useWork } from "../workspace";
 export interface AgentProvider {
   id: string;
   display_name: string;
+  bridge_only?: boolean;
 }
 interface Presence {
+  host_id?: string;
   principal_id: string;
   presence: string;
   provider: string | null;
 }
-interface DirectoryAgent {
+export interface DirectoryAgent {
+  host_id?: string;
   principal_id: string | null;
   provider: string;
 }
+export function providerFor(providers: AgentProvider[], row?: DirectoryAgent | Presence) {
+  return providers.find(p => p.id === row?.provider && (!p.bridge_only || !!row.host_id));
+}
+
 export interface DeliveryReceipt {
   delivery_id: string;
   subscriber_id: string;
@@ -126,7 +133,7 @@ export function ChannelContractBar({
   presence?: string;
 }) {
   return (
-    <div className="grid gap-1 text-xs text-muted-foreground" role="status">
+    <div className="grid gap-1 break-words text-xs text-muted-foreground" role="status">
       <p>
         {agent && provider
           ? `Replies appear here in Plug · Wakes ${agent} via ${provider}`
@@ -153,9 +160,15 @@ export function useDiscussionChannel(target: GraphNode, managerChat: boolean, me
   const manager = managerChat ? projectManager(graph, target)?.agent : undefined;
   const [selection, setSelection] = useState({ target: target.id, value: "" });
   const value = selection.target === target.id ? selection.value : "";
-  const agents = (directory?.data?.agents ?? []).flatMap((row) => {
+  const directoryRows = directory?.data?.agents ?? [];
+  const hosts = new Map(directoryRows.map(row => [row.principal_id, row.host_id]));
+  const displayName = (node: GraphNode) => {
+    const host = hosts.get(node.id);
+    return host ? nameOf(node) + " · " + host : nameOf(node);
+  };
+  const agents = directoryRows.flatMap((row) => {
     const node = row.principal_id && graph.byId.get(row.principal_id);
-    return node && node.fields.active !== false && providers.some((p) => p.id === row.provider) ? [node] : [];
+    return node && node.fields.active !== false && providerFor(providers, row) ? [node] : [];
   });
   const defaultRecipient = mentions.length ? graph.byId.get(mentions[0]) : manager;
   const selected = value === "" ? defaultRecipient : agents.find((n) => n.id === value);
@@ -166,13 +179,17 @@ export function useDiscussionChannel(target: GraphNode, managerChat: boolean, me
     enabled && !!selected && providers.length > 0,
   );
   const presence = lookup?.data?.presence[0];
-  const provider = providers.find((p) => p.id === presence?.provider);
+  const provider = providerFor(providers, presence);
+  const via = presence?.host_id && provider ? provider.display_name + " on " + presence.host_id : provider?.display_name;
   const recipient = selected && provider ? nameOf(selected) : undefined;
   const staleSelection = !!value && value !== "plug-only" && !selected;
   // A disappeared binding must never silently retarget an explicit message.
   const addressed = [...new Set([...(value && value !== "plug-only" ? [value] : []), ...mentions])];
   const to = value === "plug-only" || staleSelection ? [] : addressed.length ? addressed : undefined;
-  const addressedNames = to?.map(id => graph.byId.has(id) ? nameOf(graph.byId.get(id)) : id).join(", ");
+  const addressedNames = to?.map(id => {
+    const node = graph.byId.get(id);
+    return node ? displayName(node) : id;
+  }).join(", ");
   const checking = enabled && (!discovery || (selected && providers.length > 0 && !lookup));
   const uncertain = discovery?.error || lookup?.error;
   const panel = (managerChat || enabled || mentions.length > 0) && (
@@ -182,16 +199,20 @@ export function useDiscussionChannel(target: GraphNode, managerChat: boolean, me
           <PrincipalPicker accessory={provider && selected ? <AgentPresenceDot presence={presence?.presence} /> : undefined} label="Message target" className="shrink text-xs" value={staleSelection ? "plug-only" : value}
             onChange={id => setSelection({ target: target.id, value: id })} options={[
               { id: "", name: defaultRecipient ? nameOf(defaultRecipient) : "Default route", node: defaultRecipient, avatar: !!defaultRecipient,
-                label: "To: " + (defaultRecipient ? nameOf(defaultRecipient) : "Default route") + (!value && presence ? " (" + presenceLabel(presence.presence) + ")" : "") },
+                label: "To: " + (defaultRecipient ? displayName(defaultRecipient) : "Default route") + (!value && presence ? " (" + presenceLabel(presence.presence) + ")" : "") },
               { id: "plug-only", name: "Plug discussion only", avatar: false },
-              ...agents.map(n => ({ id: n.id, name: nameOf(n), node: n, label: "To: " + nameOf(n) + (value === n.id && presence ? " (" + presenceLabel(presence.presence) + ")" : "") })),
+              ...agents.map(n => ({ id: n.id, name: nameOf(n), node: n, label: "To: " + displayName(n) + (value === n.id && presence ? " (" + presenceLabel(presence.presence) + ")" : "") })),
             ]} />
         </div>
       )}
-      {mentions.length > 0 && to?.length ? (
+      {presence?.host_id && presence.presence === "offline" && recipient && (!to || to.length === 1) ? (
+        <p role="status" className="break-words text-xs text-muted-foreground">
+          {recipient} is offline on {presence.host_id}. Plug will keep your message here.
+        </p>
+      ) : mentions.length > 0 && to?.length ? (
         <p role="status" className="text-xs text-muted-foreground">
           {to.length === 1 && recipient && provider
-            ? `Wakes ${recipient} via ${provider.display_name} · Replies appear here`
+            ? `Wakes ${recipient} via ${via} · Replies appear here`
             : `Addressed to ${addressedNames} · ${enabled ? "Space rules determine delivery" : "Saved in Plug"}`}
         </p>
       ) : checking ? (
@@ -201,7 +222,7 @@ export function useDiscussionChannel(target: GraphNode, managerChat: boolean, me
       ) : !managerChat && enabled && providers.length > 0 && value !== "plug-only" && !staleSelection ? (
         <p className="text-xs text-muted-foreground">Replies appear here in Plug · Space rules determine delivery</p>
       ) : (
-        <ChannelContractBar agent={recipient} provider={provider?.display_name} presence={presence?.presence} />
+        <ChannelContractBar agent={recipient} provider={via} presence={presence?.presence} />
       )}
     </div>
   );
@@ -212,6 +233,8 @@ export function deliveryLabel(receipt: DeliveryReceipt, now = Date.now()) {
   if (receipt.status === "responded" || receipt.responded_rev != null) return "Replied";
   if (receipt.status === "acked") return "Read";
   if (["failed", "suppressed", "unroutable"].includes(receipt.status)) return "Not delivered";
+  if (receipt.reason === "bridge_pending") return "Waiting for host";
+  if (receipt.reason === "bridge_indeterminate") return "Delivery unconfirmed";
   return now - receipt.at > 120000 ? "Waiting >2m" : "Queued";
 }
 
@@ -230,7 +253,7 @@ export function MessageDeliveryStrip({ receipts }: { receipts: DeliveryReceipt[]
           >
             <Badge
               size="sm"
-              tone={label === "Not delivered" || label === "Waiting >2m" ? "warning" : "neutral"}
+              tone={["Not delivered", "Waiting >2m", "Delivery unconfirmed"].includes(label) ? "warning" : "neutral"}
               title={row.reason}
             >
               {label}

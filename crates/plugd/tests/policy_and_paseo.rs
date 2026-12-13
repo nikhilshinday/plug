@@ -1,4 +1,5 @@
 mod common;
+mod multi_host;
 
 use axum::{Json, Router, extract::State, routing::post};
 use common::launch;

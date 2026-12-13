@@ -3,7 +3,8 @@ import { z } from "zod";
 
 export const role = z.enum(["coordinator", "worker", "reviewer", "observer"]);
 export type Role = z.infer<typeof role>;
-export const nodeId = z.string().regex(/^[0-7][0-9A-HJKMNP-TV-Z]{25}$/);
+export const nodeId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/);
+export const ulid = z.string().regex(/^[0-7][0-9A-HJKMNP-TV-Z]{25}$/);
 export const serverUrl = z.url({ protocol: /^https?$/ }).refine(value => {
   let url: URL;
   try { url = new URL(value); } catch { return false; }
@@ -23,7 +24,7 @@ export const settingsSchema = z.object({
   ).default(12),
 }).refine(values => !values.enabled ||
   (values.defaultHumanSponsorNodeId !== "" && values.provisionerTokenFile.trim() !== ""),
-  "Set the sponsor ULID and provisioner token file before enabling the broker.");
+  "Set the sponsor node ID and provisioner token file before enabling the broker.");
 export type Settings = z.infer<typeof settingsSchema>;
 export const brokerSettings = defineSettings({
   id: "broker", scope: "host", version: 1, schema: settingsSchema,

@@ -1,12 +1,14 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, mkdir, open, rename, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { z } from "zod";
+import { runtimeId } from "./address";
 import { principal } from "../shared/rpc";
 import { serverUrl, spaceId } from "../shared/settings";
 
 const recordSchema = principal.extend({
+  paseoAgentId: runtimeId, runtimeHostId: runtimeId.optional(),
   tokenPrefix: z.string().min(1).nullable(),
   plugServerUrl: serverUrl, spaceId, provisionerTokenFile: z.string().min(1),
 });
@@ -66,6 +68,26 @@ export class AgentStore {
       if (missing(error)) return null;
       throw error;
     }
+  }
+
+  async records() {
+    const result: AgentRecord[] = [];
+    try {
+      await this.checkDirectory();
+      for (const file of await readdir(this.directory)) {
+        if (!/^[a-f0-9]{64}\.json$/.test(file)) continue;
+        try {
+          const path = join(this.directory, file);
+          const record = recordSchema.parse(JSON.parse(await privateFile(path)));
+          if (path === this.statePath(record.paseoAgentId)) result.push(record);
+        } catch {
+          // A concurrent close or a corrupt file must not block other agents.
+        }
+      }
+    } catch (error) {
+      if (!missing(error)) throw error;
+    }
+    return result;
   }
 
   async save(record: AgentRecord) {

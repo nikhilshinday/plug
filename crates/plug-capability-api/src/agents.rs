@@ -45,6 +45,17 @@ pub enum SendMode {
 }
 identifier!(ProviderId);
 identifier!(RuntimeAgentId);
+identifier!(RuntimeHostId);
+identifier!(BridgeSessionId);
+
+/// The provider and daemon are part of the address. A runtime ID alone is local.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BridgeTarget {
+    pub provider: ProviderId,
+    pub host_id: RuntimeHostId,
+    pub runtime_agent_id: RuntimeAgentId,
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

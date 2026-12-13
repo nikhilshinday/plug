@@ -1,5 +1,7 @@
 //! Space-scoped graph principal bindings for agent runtime providers.
+mod bridge;
 use async_trait::async_trait;
+use bridge::{Address, Bridges};
 use plug_capability_api::{agents::*, notify::*};
 use plug_model::{ApiError, ErrorCode, Node, NodeId, OntologyDocument};
 use plug_net::{PluginExtension, PluginQueryContext, PluginRequestContext};
@@ -31,7 +33,7 @@ struct Binding {
     provider: ProviderId,
     id_field: String,
 }
-type Address = (ProviderId, RuntimeAgentId);
+
 impl Settings {
     fn read(doc: &OntologyDocument) -> Result<Self, ApiError> {
         doc.plugins
@@ -47,10 +49,10 @@ impl Settings {
             .bindings
             .iter()
             .find(|b| b.node_types.iter().any(|t| t == node.node_type.as_str()))?;
-        Some((
+        Address::parse(
             binding.provider.clone(),
-            RuntimeAgentId::new(node.fields.get(&binding.id_field)?.as_str()?).ok()?,
-        ))
+            node.fields.get(&binding.id_field)?.as_str()?,
+        )
     }
     async fn bound_nodes(
         &self,
@@ -72,6 +74,7 @@ impl Settings {
     }
 }
 pub struct AgentsPlugin {
+    bridges: Bridges,
     messaging: BTreeMap<ProviderId, Arc<dyn AgentMessaging>>,
     management: BTreeMap<ProviderId, Arc<dyn AgentManagement>>,
     evaluator: Option<Arc<dyn ExprEvaluator>>,
@@ -82,6 +85,7 @@ impl AgentsPlugin {
         management: Vec<Arc<dyn AgentManagement>>,
     ) -> Self {
         Self {
+            bridges: Bridges::default(),
             messaging: messaging
                 .into_iter()
                 .map(|p| (p.provider_id().clone(), p))
@@ -117,11 +121,15 @@ impl AgentsPlugin {
             .map_err(|_| DeliveryError::Unavailable)?
             .and_then(|n| cfg.address(&n)))
     }
-    fn providers(&self) -> Value {
+    fn providers(&self, bound: &BTreeMap<NodeId, Address>) -> Value {
         let ids: BTreeSet<_> = self
             .messaging
             .keys()
             .chain(self.management.keys())
+            .chain(bound.values().filter_map(|a| match a {
+                Address::Remote(t) => Some(&t.provider),
+                Address::Local(..) => None,
+            }))
             .collect();
         let rows = ids
             .into_iter()
@@ -131,6 +139,14 @@ impl AgentsPlugin {
                 let display_name = messaging
                     .map(|p| p.display_name())
                     .or_else(|| management.map(|p| p.display_name()));
+                if messaging.is_none() && management.is_none() {
+                    let mut caps = MessagingCaps::default();
+                    caps.queue = true;
+                    return json!({
+                        "id":id, "display_name":id, "bridge_only":true,
+                        "messaging":caps, "management":ManagementCaps::default()
+                    });
+                }
                 json!({
                     "id": id,
                     "display_name": display_name,
@@ -154,6 +170,33 @@ impl NotificationSink for AgentsPlugin {
     ) -> Result<Option<bool>, DeliveryError> {
         Ok(Some(self.resolve(r, id).await?.is_some()))
     }
+    async fn bridge_target(
+        &self,
+        r: &dyn StorageReader,
+        id: NodeId,
+    ) -> Result<Option<BridgeTarget>, DeliveryError> {
+        Ok(match self.resolve(r, id).await? {
+            Some(Address::Remote(t)) => Some(t),
+            _ => None,
+        })
+    }
+    fn heartbeat(
+        &self,
+        space: &plug_model::SpaceId,
+        principal: NodeId,
+        target: &BridgeTarget,
+        session: &BridgeSessionId,
+        presence: Presence,
+    ) -> Result<(), DeliveryError> {
+        self.bridges.renew(
+            space,
+            principal,
+            target,
+            session,
+            presence,
+            std::time::Instant::now(),
+        )
+    }
     async fn deliver(&self, req: &DeliveryRequest<'_>) -> Result<DeliveryOutcome, DeliveryError> {
         if req
             .reader
@@ -165,7 +208,9 @@ impl NotificationSink for AgentsPlugin {
         {
             return Err(DeliveryError::Rejected);
         }
-        let Some((provider, id)) = self.resolve(req.reader, req.subscriber_id).await? else {
+        let Some(Address::Local(provider, id)) =
+            self.resolve(req.reader, req.subscriber_id).await?
+        else {
             return Ok(DeliveryOutcome::Skipped(SkipReason::RecipientUnbound));
         };
         let Some(provider) = self.messaging.get(&provider) else {
@@ -273,9 +318,6 @@ impl PluginExtension for AgentsPlugin {
     }
     async fn query(&self, c: PluginQueryContext<'_>) -> Result<Value, ApiError> {
         let view = c.kernel.authorized_snapshot(c.actor, c.space_id).await?;
-        if c.name == "providers" {
-            return Ok(self.providers());
-        }
         let meta = view.space_meta().await?;
         let doc = view
             .get_ontology_arc(meta.ontology_rev)
@@ -283,6 +325,7 @@ impl PluginExtension for AgentsPlugin {
             .ok_or_else(|| invalid("missing ontology"))?;
         let cfg = Settings::read(&doc)?;
         match c.name {
+            "providers" => Ok(self.providers(&cfg.bound_nodes(&view).await?)),
             "presence" => {
                 let ids: Vec<NodeId> = serde_json::from_value(c.params["principal_ids"].clone())
                     .map_err(|_| invalid("principal_ids must be an array of local IDs"))?;
@@ -301,7 +344,11 @@ impl PluginExtension for AgentsPlugin {
                         })
                     {
                         match cfg.address(&n) {
-                            Some((p, a)) => groups.entry(p).or_default().push((id, a)),
+                            Some(Address::Local(p, a)) => groups.entry(p).or_default().push((id, a)),
+                            Some(Address::Remote(target)) => rows.push(json!({
+                                "principal_id":id, "provider":target.provider, "host_id":target.host_id,
+                                "presence":self.bridges.presence(c.space_id,id,&target)
+                            })),
                             None => rows.push(
                                 json!({"principal_id":id,"provider":null,"presence":"unbound"}),
                             ),
@@ -355,19 +402,31 @@ impl PluginExtension for AgentsPlugin {
                 };
                 let mut runtime = BTreeMap::new();
                 for (p, g) in &self.management {
-                    if !allow && !bound.values().any(|(id, _)| id == p) {
+                    if !allow
+                        && !bound
+                            .values()
+                            .any(|a| matches!(a,Address::Local(id,_) if id == p))
+                    {
                         continue;
                     }
                     let mut filter = AgentFilter::default();
                     filter.include_archived = true;
                     for a in g.list(&filter).await.unwrap_or_default() {
-                        runtime.insert((p.clone(), a.id.clone()), a);
+                        runtime.insert(Address::Local(p.clone(), a.id.clone()), a);
                     }
                 }
                 let mut rows = Vec::new();
                 let row = |principal: Option<NodeId>,
-                           (provider, id): &Address,
+                           addr: &Address,
                            info: Option<&RuntimeAgent>| {
+                    let Address::Local(provider, id) = addr else {
+                        let (Some(n), Address::Remote(t)) = (principal, addr) else {
+                            unreachable!()
+                        };
+                        return json!({"principal_id":n,"provider":t.provider,"host_id":t.host_id,
+                            "runtime_agent_id":t.runtime_agent_id, "name":null, "workspace_title":null,
+                            "presence":self.bridges.presence(c.space_id,n,t)});
+                    };
                     json!({
                         "principal_id": principal,
                         "provider": provider,
@@ -404,7 +463,9 @@ mod tests {
             "id":"helper-1","space_id":"demo","node_type":"helper","fields":{"runtime_handle":"worker-3"},
             "rev":1,"created_at_ms":0,"updated_at_ms":0,"created_by":"human"
         })).unwrap();
-        let (provider, runtime) = cfg.address(&n).unwrap();
+        let Some(Address::Local(provider, runtime)) = cfg.address(&n) else {
+            panic!()
+        };
         assert_eq!(provider.as_str(), "demo");
         assert_eq!(runtime.as_str(), "worker-3");
         n.node_type = "other".into();

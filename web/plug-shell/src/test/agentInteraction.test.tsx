@@ -104,6 +104,8 @@ it("reads the public statuses and only reports a reply when it is recorded", () 
   const at = 1000;
   const label = (status: DeliveryReceipt["status"], age = 1) => deliveryLabel({ ...receipt, status, at }, at + age);
   expect(label("waiting")).toBe("Queued");
+  expect(deliveryLabel({ ...receipt, status: "waiting", reason: "bridge_pending" })).toBe("Waiting for host");
+  expect(deliveryLabel({ ...receipt, status: "waiting", reason: "bridge_indeterminate" })).toBe("Delivery unconfirmed");
   expect(label("queued_in_sink", 120001)).toBe("Waiting >2m");
   expect(label("acked", 120001)).toBe("Read");
   expect(label("responded")).toBe("Replied");
@@ -211,4 +213,26 @@ it("includes paused runtime rules, previews the draft separately, and writes the
   fireEvent.click(screen.getByRole("button", { name: "Delivery Audit Log" }));
   expect(await screen.findByText("Not delivered")).toBeTruthy();
   expect(screen.getByRole("link").getAttribute("href")).toContain("issue-153");
+});
+
+it("shows the host for each remote route and excludes unqualified agents with no local adapter", async () => {
+  const w = await demoWork({ plugins: ["plug.agents", "plug.subscriptions"] });
+  const agents = [
+    { principal_id: "astra", provider: provider.id, host_id: "forge", presence: "idle" },
+    { principal_id: "cody", provider: provider.id, host_id: "laptop", presence: "offline" },
+    { principal_id: "nikhil", provider: provider.id },
+  ];
+  queries(w, (name, args) => {
+    if (name === "providers") return { providers: [{ ...provider, bridge_only: true }] };
+    if (name === "directory") return { agents };
+    if (name === "presence") return { presence: agents.filter(a => a.principal_id === (args.principal_ids as string[])[0]) };
+    return { deliveries: [] };
+  });
+  renderWork(w, <ProjectOverview node={w.graph.byId.get("surfaces")!} tab="overview" openProject={vi.fn()} />);
+  expect(await screen.findByText(/Wakes Astra via Test provider on forge/)).toBeTruthy();
+  fireEvent.keyDown(await screen.findByRole("button", { name: /Message target.*forge/ }), { key: "ArrowDown" });
+  const laptop = await screen.findByRole("menuitemradio", { name: /Cody · laptop/ });
+  expect(screen.queryByRole("menuitemradio", { name: /Nikhil/ })).toBeNull();
+  fireEvent.click(laptop);
+  expect(await screen.findByText(/Cody is offline on laptop/)).toBeTruthy();
 });

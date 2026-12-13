@@ -37,15 +37,15 @@ function Form({ settings, theme }: { settings: Ready; theme: Theme }) {
   };
   return <View style={{ gap: 12 }}>
     <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
-      <Text style={{ color: colors.foreground }}>Enable provisioning</Text>
-      <Switch accessibilityLabel="Enable provisioning" value={draft.enabled}
+      <Text style={{ color: colors.foreground }}>Enable provisioning and host bridge</Text>
+      <Switch accessibilityLabel="Enable provisioning and host bridge" value={draft.enabled}
         onValueChange={enabled => setDraft({ ...draft, enabled })} />
     </View>
     {field("Plug server URL", draft.plugServerUrl, plugServerUrl => setDraft({ ...draft, plugServerUrl }))}
     {field("Space ID", draft.spaceId, spaceId => setDraft({ ...draft, spaceId }))}
     {field("Provisioner token file on daemon (0600)", draft.provisionerTokenFile,
       provisionerTokenFile => setDraft({ ...draft, provisionerTokenFile }))}
-    {field("Human sponsor node ULID", draft.defaultHumanSponsorNodeId,
+    {field("Human sponsor node ID", draft.defaultHumanSponsorNodeId,
       defaultHumanSponsorNodeId => setDraft({ ...draft, defaultHumanSponsorNodeId }))}
     <Text style={{ color: colors.foregroundMuted }}>Default agent role</Text>
     <Roles theme={theme} value={draft.defaultAgentRole} onChange={defaultAgentRole => setDraft({ ...draft, defaultAgentRole })} />

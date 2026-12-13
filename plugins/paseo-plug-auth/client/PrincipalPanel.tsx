@@ -34,6 +34,7 @@ export function PrincipalPanel({ params, host, theme, layout }: PluginAgentPanel
     {record === null && <Text style={{ color: colors.foregroundMuted }}>No provisioned credential.</Text>}
     {record && <>
       <Text selectable style={text}>Principal · {record.agentNodeId}</Text>
+      <Text selectable style={text}>Paseo host · {record.runtimeHostId ?? "Local only"}</Text>
       <Text selectable style={text}>Delegated by {record.delegatedBy.kind} · {record.delegatedBy.nodeId}</Text>
       <Text style={{ color: record.chain.state === "complete" ? colors.statusSuccess : colors.statusWarning }}>
         Delegation chain · {record.chain.state}

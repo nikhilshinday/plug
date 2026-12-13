@@ -8,6 +8,12 @@ import { runtimeId } from "./address";
 
 const run = promisify(execFile);
 const agent = z.object({ id: z.string(), status: z.string(), archivedAt: z.unknown().optional() });
+const acceptance = z.object({
+  agentId: runtimeId,
+  status: z.enum(["queued", "sent"]),
+  activeTurnBehavior: z.literal("queue").optional(),
+  error: z.null().optional(),
+});
 export type Presence = "idle" | "working" | "starting";
 export interface Runtime {
   hostId(): Promise<string>;
@@ -58,7 +64,14 @@ export class LocalPaseo implements Runtime {
     try {
       const path = join(dir, "reference");
       await writeFile(path, message, { mode: 0o600, flag: "wx" });
-      await this.cli(["send", "--no-wait", "--behavior", "queue", "--json", agentId, "--prompt-file", path]);
+      const output = await this.cli(["send", "--no-wait", "--behavior", "queue", "--json", agentId, "--prompt-file", path]);
+      // A zero exit alone cannot confirm the handoff. Never expose CLI diagnostics
+      // or resend a message that might already be in the queue.
+      try {
+        const result = acceptance.safeParse(JSON.parse(output));
+        if (result.success && result.data.agentId === agentId) return;
+      } catch { /* An invalid JSON response is also indeterminate. */ }
+      throw new Error("Paseo did not confirm acceptance for the expected agent.");
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

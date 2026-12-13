@@ -1,19 +1,25 @@
 // Run with npm run test:bridge after building plugd. Uses real HTTP, SQLite,
-// the BuildBetter ontology and broker keys. Paseo queues stay in memory.
+// the BuildBetter ontology and broker keys. Only disposable CLI executables receive messages.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { settingsSchema } from "../../shared/settings";
 import { Bridge } from "../bridge";
 import { PlugBroker } from "../plugBroker";
 import { AgentStore } from "../state";
+import { disposablePaseo } from "./paseoCli";
 
-test("only the addressed host queues a discussion and its restarted bridge confirms acceptance", { timeout: 30000 }, async t => {
+test("only the addressed host queues a discussion and its restarted bridge confirms acceptance",
+  { timeout: 30000 }, t => checkHandoff(t, "restart"));
+test("a mismatched CLI result stays indeterminate in Plug with no second send",
+  { timeout: 30000 }, t => checkHandoff(t, "mismatch"));
+
+async function checkHandoff(t: TestContext, scenario: "restart" | "mismatch") {
   const root = await mkdtemp(join(tmpdir(), "plug-bridge-test-"));
   const key = join(root, "admin");
   const spaceId = "bridge-test";
@@ -55,18 +61,16 @@ test("only the addressed host queues a discussion and its restarted bridge confi
   const [human, projectId] = seed.results.map((row: { node_id: string }) => row.node_id);
   const config = settingsSchema.parse({ enabled: true, plugServerUrl, spaceId, provisionerTokenFile: key,
     defaultHumanSponsorNodeId: human });
-  const messages: { host: string; id: string; prompt: string }[] = [];
+  const makeHost = await disposablePaseo(t);
   async function provision(host: string) {
-    const broker = new PlugBroker(join(root, host), async () => config, async () => host);
+    const cli = await makeHost(host, "same-agent");
+    const broker = new PlugBroker(join(root, host), async () => config, () => cli.runtime.hostId());
     const input = { paseoAgentId: "same-agent", name: "Manager", projectId, role: "coordinator" as const };
     const principal = await broker.provisionAgentPrincipal(input);
     assert.ok(principal);
     assert.equal((await broker.provisionAgentPrincipal(input))?.agentNodeId, principal.agentNodeId);
-    const restart = () => new Bridge(new AgentStore(join(root, host)), async () => config, {
-      hostId: async () => host, agents: async () => new Map([["same-agent", "working"]]),
-      queue: async (target, id, prompt) => { messages.push({ host: target, id, prompt }); },
-    });
-    return { principal, bridge: restart(), restart, broker };
+    const restart = () => new Bridge(new AgentStore(join(root, host)), async () => config, cli.runtime);
+    return { principal, bridge: restart(), restart, broker, cli };
   }
   const forge = await provision("forge");
   const laptop = await provision("laptop");
@@ -83,30 +87,37 @@ test("only the addressed host queues a discussion and its restarted bridge confi
   for (let i = 0; i < 65 && (await audit())?.reason !== "bridge_pending"; i++) await sleep(200);
   assert.equal((await audit())?.reason, "bridge_pending");
   await laptop.bridge.tick();
-  assert.equal(messages.length, 0);
-  // Drop just the confirmation before the server sees it. Restart with a
-  // fresh store and session, and recover from the private receipt alone.
-  const realFetch = globalThis.fetch;
-  const lost = t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
-    if (url.endsWith("/bridge/poll") && JSON.parse(init.body as string).queued) {
-      throw new Error("confirmation not sent");
-    }
-    return realFetch(url, init);
-  });
-  const warn = t.mock.method(console, "warn", () => {});
-  await forge.bridge.tick();
-  lost.mock.restore();
-  warn.mock.restore();
-  assert.equal((await audit()).reason, "bridge_indeterminate");
+  assert.deepEqual(await laptop.cli.sent(), []);
   const receiptFiles = async () => (await readdir(join(root, "forge"))).filter(f => f.endsWith(".queued"));
-  assert.equal((await receiptFiles()).length, 1);
-  await forge.restart().tick();
+  const warn = t.mock.method(console, "warn", () => {});
+  if (scenario === "restart") {
+    // Drop only the confirmation. Recover with a new store and session.
+    const realFetch = globalThis.fetch;
+    const lost = t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      if (url.endsWith("/bridge/poll") && JSON.parse(init.body as string).queued) {
+        throw new Error("confirmation not sent");
+      }
+      return realFetch(url, init);
+    });
+    await forge.bridge.tick();
+    lost.mock.restore();
+    assert.equal((await audit()).reason, "bridge_indeterminate");
+    assert.equal((await receiptFiles()).length, 1);
+    await forge.restart().tick();
+    assert.equal((await audit()).status, "queued_in_sink");
+  } else {
+    await forge.cli.respond(JSON.stringify({ agentId: "another-agent", status: "queued" }));
+    await forge.bridge.tick();
+    assert.equal((await audit()).reason, "bridge_indeterminate");
+    await forge.bridge.tick();
+    assert.equal((await audit()).reason, "bridge_indeterminate");
+  }
+  warn.mock.restore();
   assert.equal((await receiptFiles()).length, 0);
-  assert.equal(messages.length, 1);
-  assert.equal(messages[0].host, "forge");
-  assert.equal(messages[0].id, "same-agent");
-  assert.ok(messages[0].prompt.includes(thread) && !messages[0].prompt.includes("private body"));
-  assert.equal((await audit()).status, "queued_in_sink");
+  assert.deepEqual(await forge.cli.sent(), ["same-agent"]);
+  assert.deepEqual(await laptop.cli.sent(), []);
+  const message = await forge.cli.message();
+  assert.ok(message.includes(thread) && !message.includes("private body"));
   await forge.broker.revokeAgentPrincipal("same-agent");
   await laptop.broker.revokeAgentPrincipal("same-agent");
-});
+}

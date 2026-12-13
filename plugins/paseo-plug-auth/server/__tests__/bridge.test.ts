@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { settingsSchema } from "../../shared/settings";
 import { Bridge } from "../bridge";
-import { LocalPaseo, type Runtime } from "../localPaseo";
+import type { Runtime } from "../localPaseo";
+import { disposablePaseo } from "./paseoCli";
 import { AgentStore, type AgentRecord } from "../state";
 
 const notice = {
@@ -169,31 +170,46 @@ test("a close during poll or an incorrect space prevents a local enqueue", async
 });
 
 test("the local CLI uses only the exact home and ID, queue mode and a private temporary prompt", async t => {
-  const home = await mkdtemp(join(tmpdir(), "bridge-cli-"));
-  const path = process.env.PATH;
-  t.after(async () => { process.env.PATH = path; await rm(home, { force: true, recursive: true }); });
-  // Only a disposable CLI is visible in this test.
-  await writeFile(join(home, "paseo"), `#!/bin/sh
-set -eu
-test "$1" = --home && test "$2" = "$PASEO_HOME" || exit 1
-shift 2
-case "$1" in
-  daemon) echo '{"serverId":"forge","localDaemon":"running","connectedDaemon":"reachable","home":"'$PASEO_HOME'"}' ;;
-  --json) echo '[{"id":"exact","status":"running"},{"id":"closed","status":"closed"},{"id":"archive","status":"idle","archivedAt":"now"}]' ;;
-  send)
-    test "$*" = "send --no-wait --behavior queue --json exact --prompt-file $8" || exit 1
-    test "$(/usr/bin/stat -c %a "$8")" = 600 || exit 1
-    /bin/cat "$8" > "$PASEO_HOME/message"
-    echo "$8" > "$PASEO_HOME/path" ;;
-  *) exit 1 ;;
-esac
-`, { mode: 0o700 });
-  process.env.PATH = home;
-  const local = new LocalPaseo(home);
+  const host = await disposablePaseo(t);
+  const cli = await host("forge", "exact");
+  const local = cli.runtime;
   for (const id of ["ex", "closed", "archive", "--option"]) await assert.rejects(local.queue("forge", id, "skip"));
   await assert.rejects(local.queue("laptop", "exact", "skip"));
+  assert.deepEqual(await cli.sent(), []);
   await local.queue("forge", "exact", "a reference");
-  assert.equal(await readFile(join(home, "message"), "utf8"), "a reference");
-  const prompt = (await readFile(join(home, "path"), "utf8")).trim();
-  await assert.rejects(readFile(prompt), { code: "ENOENT" });
+  assert.equal(await cli.message(), "a reference");
+  await assert.rejects(readFile(await cli.promptFile()), { code: "ENOENT" });
+  await cli.respond(JSON.stringify({ agentId: "exact", status: "sent", message: "sent without waiting" }));
+  await local.queue("forge", "exact", "immediate");
+  assert.deepEqual(await cli.sent(), ["exact", "exact"]);
+});
+
+test("zero exit without matching CLI acceptance leaves the handoff unconfirmed", async t => {
+  const host = await disposablePaseo(t);
+  const cli = await host("forge", "exact");
+  const { config, store, root } = await setup(t);
+  const bridge = new Bridge(store, async () => config, cli.runtime);
+  const reports: (string | undefined)[] = [];
+  const warnings: string[] = [];
+  t.mock.method(console, "warn", (value: string) => { warnings.push(value); });
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    const { queued } = JSON.parse(init.body as string);
+    reports.push(queued);
+    return Response.json({ delivery: queued ? null : notice });
+  });
+  const replies = [
+    "", "private diagnostic", "{}", '{"agentId":"exact","status":"error"}',
+    '{"agentId":"exact-suffix","status":"queued"}',
+    '{"agentId":"exact","status":"queued","activeTurnBehavior":"interrupt"}',
+    '{"agentId":"exact","status":"queued","error":"private diagnostic"}',
+  ];
+  for (const reply of replies) {
+    await cli.respond(reply);
+    await bridge.tick();
+    await assert.rejects(readFile(await cli.promptFile()), { code: "ENOENT" });
+  }
+  assert.deepEqual(reports, replies.map(() => undefined));
+  assert.equal(warnings.length, replies.length);
+  assert.ok(warnings.every(warning => !warning.includes("private diagnostic")));
+  assert.ok(!(await readdir(root)).some(f => f.endsWith(".queued")));
 });

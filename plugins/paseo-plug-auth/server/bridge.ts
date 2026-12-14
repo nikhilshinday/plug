@@ -11,7 +11,7 @@ const notice = z.object({
   anchor: nodeId.nullish(), node_ids: z.array(nodeId), instruction: z.string(),
   reply: z.object({ node_id: nodeId, target: z.string() }).nullish(),
 });
-const response = z.object({ delivery: notice.nullable() });
+const response = z.object({ delivery: notice.nullable(), error: z.null().optional() });
 
 function prompt(n: z.infer<typeof notice>) {
   return [
@@ -61,8 +61,11 @@ export class Bridge {
     if (!config.enabled || this.stopped) return;
     const { records: all, receipts } = await this.store.scan();
     const records = all.filter(r => active(r, config));
-    const keys = new Set(records.map(receiptKey));
-    for (const key of this.unsaved.keys()) if (!keys.has(key)) this.unsaved.delete(key);
+    // A different selected space or server pauses a binding without retiring it.
+    if (this.unsaved.size) {
+      const keys = new Set(all.filter(r => r.phase === "active" && r.expiresAtMs > Date.now()).map(receiptKey));
+      for (const key of this.unsaved.keys()) if (!keys.has(key)) this.unsaved.delete(key);
+    }
     if (!records.length) return;
     const host = await this.runtime.hostId();
     const local = records.filter(r => r.runtimeHostId === host);
@@ -111,16 +114,18 @@ export class Bridge {
 
   private async poll(record: AgentRecord, presence?: Presence, previous?: QueueReceipt) {
     const { runtimeHostId: host, paseoAgentId: agent, tokenPrefix: prefix } = record;
-    // Discovery or another poll can outlive a binding. A claim is durable
-    // even if we later decline to enqueue, so check before claiming too.
-    if (!host || !prefix || !(await this.isCurrent(record))) return;
+    if (!host || !prefix) return;
     const url = record.plugServerUrl.replace(/\/+$/, "") + "/v1/spaces/" + record.spaceId +
       "/plugins/plug.subscriptions/bridge/poll";
     const request = async (receipt?: QueueReceipt) => {
+      if (this.stopped) return undefined;
       const token = (await privateFile(this.store.tokenPath(agent))).trim();
       if (!token.startsWith(prefix + ".") || !/^[A-Za-z0-9._~+/-]+=*$/.test(token)) {
         throw new Error("Invalid agent credential.");
       }
+      // Both discovery and recording a queue receipt can outlive the route.
+      // Recheck it at dispatch, including for the first confirmation.
+      if (!(await this.isCurrent(record))) return undefined;
       const result = await fetch(url, {
         method: "POST", signal: AbortSignal.timeout(5000), redirect: "error",
         headers: { "Content-Type": "application/json", "Plug-RPC": "1", Authorization: "Bearer " + token },
@@ -134,7 +139,9 @@ export class Bridge {
     };
     // An old session is valid only for its original queue confirmation.
     const confirm = async (receipt: QueueReceipt) => {
-      await request(receipt);
+      const delivery = await request(receipt);
+      if (delivery === undefined) return; // Deferred locally. Keep the receipt.
+      if (delivery !== null) throw new Error("Unexpected delivery during bridge confirmation.");
       this.unsaved.delete(receiptKey(record));
       await this.store.clearReceipt(record, receipt.deliveryId);
     };

@@ -26,7 +26,9 @@ The bridge rechecks the active binding before polling and before enqueueing a ne
 
 The bridge confirms acceptance only when the CLI exits successfully and its JSON result names the exact agent with status `queued` or `sent`. If the result reports an active-turn behavior, it must be `queue`. An empty, inconsistent or malformed result leaves the handoff unconfirmed.
 
-After acceptance, the bridge saves the delivery ID and original session in a private mode 0600 `.queued` file. The filename binds it to the server, space, host, agent, principal and credential generation. A restart retries only that confirmation, including when the agent is offline. Confirmation and credential retirement clear the corresponding files. If the CLI outcome is unknown or the process dies before saving acceptance, the delivery can remain unconfirmed. The bridge never replays ambiguous sends.
+After acceptance, the bridge saves the delivery ID and original session in a private mode 0600 `.queued` file. The filename binds it to the server, space, host, agent, principal and credential generation. The bridge checks the active binding again before confirming. Disabling the bridge or switching the server or space pauses confirmation. When the original route is active again, even after restart, the bridge can confirm the receipt without resending the message or requiring the agent to be online.
+
+Confirmation requires a successful response with `delivery: null` and no error. Otherwise the bridge keeps the receipt for a later pass. Confirmation and credential retirement clear the corresponding files. If receipt storage fails, the running bridge can still retry from memory. An unknown CLI outcome or a restart before the receipt is saved can leave a delivery unconfirmed. The bridge never replays ambiguous sends.
 
 Host IDs route messages. Possession of an agent key authorizes polling for that agent, so keep daemon homes private. A host ID provides no hardware attestation. If a handoff is unconfirmed, inspect the Plug inbox and Paseo queue before any manual retry. Disabling the plugin stops polling. Presence expires after 30 seconds without a heartbeat.
 

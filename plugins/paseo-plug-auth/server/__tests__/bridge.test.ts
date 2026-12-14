@@ -362,3 +362,85 @@ test("zero exit without matching CLI acceptance leaves the handoff unconfirmed",
   assert.ok(warnings.every(warning => !warning.includes("private diagnostic")));
   assert.ok(!(await readdir(root)).some(f => f.endsWith(".queued")));
 });
+
+for (const change of ["disabled", "stopped", "space", "server", "retiring", "rotated"] as const) {
+  test(`a route change while recording acceptance defers the confirmation (${change})`, async t => {
+    const { bridge, store, runtime, config, record, sent } = await setup(t);
+    const stop = bridge.start();
+    t.after(stop);
+    const reports: { session: string; queued?: string }[] = [];
+    t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+      const poll = JSON.parse(init.body as string);
+      reports.push(poll);
+      return Response.json({ delivery: poll.queued ? null : notice });
+    });
+    const save = store.saveReceipt.bind(store);
+    t.mock.method(store, "saveReceipt", async (...args: Parameters<typeof save>) => {
+      await save(...args);
+      switch (change) {
+        case "disabled": config.enabled = false; break;
+        case "stopped": await stop(); break;
+        case "space": config.spaceId = "other-space"; break;
+        case "server": config.plugServerUrl = "https://other.invalid"; break;
+        case "retiring": await store.save({ ...record, phase: "revoking" }); break;
+        case "rotated": await store.save({ ...record, mintedAtMs: record.mintedAtMs + 1 }); break;
+      }
+    });
+    await bridge.tick();
+    assert.equal(sent.length, 1);
+    assert.deepEqual(reports.map(r => r.queued), [undefined]);
+    assert.equal((await store.scan()).receipts.size, 1);
+    if (change === "retiring" || change === "rotated") return;
+
+    config.enabled = true;
+    config.spaceId = record.spaceId;
+    config.plugServerUrl = record.plugServerUrl;
+    await new Bridge(store, async () => config, runtime).tick();
+    assert.deepEqual(reports.map(r => r.queued), [undefined, notice.delivery_id]);
+    assert.equal(reports[1].session, reports[0].session);
+    assert.equal((await store.scan()).receipts.size, 0);
+    assert.equal(sent.length, 1);
+  });
+}
+
+test("a temporary space switch preserves an in-memory receipt after a disk failure", async t => {
+  const { bridge, config, store, record, sent } = await setup(t);
+  const reports: (string | undefined)[] = [];
+  t.mock.method(store, "saveReceipt", async () => { throw new Error("out of space"); });
+  t.mock.method(console, "warn", () => {});
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    const { queued } = JSON.parse(init.body as string);
+    reports.push(queued);
+    if (reports.length === 2) throw new Error("lost connection");
+    return Response.json({ delivery: reports.length === 1 ? notice : null });
+  });
+  await bridge.tick();
+  config.spaceId = "other-space";
+  await bridge.tick();
+  config.spaceId = record.spaceId;
+  await bridge.tick();
+  assert.deepEqual(reports, [undefined, notice.delivery_id, notice.delivery_id]);
+  assert.equal(sent.length, 1);
+});
+
+for (const [reason, response] of [
+  ["a new delivery", { delivery: notice }],
+  ["an error", { delivery: null, error: { message: "rejected" } }],
+] as const) {
+  test(`a confirmation response containing ${reason} cannot clear the original receipt`, async t => {
+    const { bridge, store, sent } = await setup(t);
+    const reports: (string | undefined)[] = [];
+    t.mock.method(console, "warn", () => {});
+    t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+      reports.push(JSON.parse(init.body as string).queued);
+      if (reports.length === 2) return Response.json(response);
+      return Response.json({ delivery: reports.length === 1 ? notice : null });
+    });
+    await bridge.tick();
+    assert.equal((await store.scan()).receipts.size, 1);
+    await bridge.tick();
+    assert.deepEqual(reports, [undefined, notice.delivery_id, notice.delivery_id]);
+    assert.equal((await store.scan()).receipts.size, 0);
+    assert.equal(sent.length, 1);
+  });
+}

@@ -1,5 +1,6 @@
 mod common;
 mod multi_host;
+mod schedules;
 
 use axum::{Json, Router, extract::State, routing::post};
 use common::launch;
@@ -182,7 +183,7 @@ async fn buildbetter_agents_can_discuss_work_with_editorial_guard_registered() {
         .unwrap();
     assert_eq!(
         plugins["plugins"],
-        json!(["editorial.guard", "plug.agents", "plug.skills"])
+        json!(["editorial.guard", "plug.agents", "plug.schedules", "plug.skills"])
     );
 
     fn link(from: &Value, kind: &str, to: &Value) -> Value {
@@ -403,7 +404,7 @@ async fn two_stage_decision_gate_feedback_llm_explain_and_guide() {
         .unwrap();
     assert_eq!(
         plugins,
-        json!({"plugins":["editorial.guard","plug.agents","plug.skills","plug.subscriptions"]})
+        json!({"plugins":["editorial.guard","plug.agents","plug.schedules","plug.skills","plug.subscriptions"]})
     );
     let fragments = f
         .rpc(

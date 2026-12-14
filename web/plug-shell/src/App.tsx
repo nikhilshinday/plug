@@ -2,6 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import {
   Activity,
   Workflow,
+  CalendarClock,
   Blocks,
   Box,
   Columns3,
@@ -76,6 +77,7 @@ import { SEARCH_EVENT, Workspace, type Work } from "./workspace";
 /* ------------------------------------------------------------------ */
 
 const ActivityView = lazy(() => import("./activity"));
+const SchedulesView = lazy(() => import("./plugins/schedules"));
 const AutomationsView = lazy(() => import("./plugins/subscriptions").then(m => ({ default: m.AutomationsView })));
 
 function ConnectionDot({ status, label }: { status: LiveStatus; label?: boolean }) {
@@ -105,6 +107,7 @@ const viewTitle = (view: View | undefined, tasksLabel: string, surface?: GraphNo
   switch (view?.name) {
     case "activity": return "Activity";
     case "automations": return "Automations";
+    case "schedules": return "Schedules";
     case "decisions":
       return "Decisions";
     case "work":
@@ -323,7 +326,7 @@ function Shell({
 
   const go = (view: View, extra?: Partial<Route>) => {
     setSheet("");
-    navigate({ view, node: "", detail: "", ...(["activity", "automations"].includes(view.name) ? {project: "", milestone: ""} : {}), ...extra });
+    navigate({ view, node: "", detail: "", ...(["activity", "automations", "schedules"].includes(view.name) ? {project: "", milestone: ""} : {}), ...extra });
   };
   const openProject = (id: string, tab: ProjectTab = "overview", milestone = "") =>
     go({ name: "project", id, tab }, { project: id, milestone });
@@ -430,6 +433,9 @@ function Shell({
         content = <div className="flex h-full min-h-0 flex-col px-3 pt-3 desk:px-5 desk:pt-4">
           <ActivityView client={client} graph={graph} headRev={revision} onInspectNode={inspect} placementEdges={projectPlacementEdges} />
         </div>;
+        break;
+      case "schedules":
+        content = plugins.includes("plug.schedules") ? <SchedulesView /> : <Empty>Schedules are unavailable in this space.</Empty>;
         break;
       case "automations":
         content = plugins.includes("plug.subscriptions") ? <AutomationsView /> : <Empty>Automations are unavailable in this space.</Empty>;
@@ -588,7 +594,7 @@ function Shell({
   const { navigation } = shellLayout(graph?.ontology, desktop);
   const sidebar = <Sidebar side={navigation === "right" ? "right" : "left"} graph={graph} session={session} view={view} route={route}
     spacePicker={spacePicker} tools={workspaceTools(false)} orphanMilestones={orphanMilestones}
-    hasSubscriptions={plugins.includes("plug.subscriptions")} needsYou={needsYou} go={go} inspect={inspect} setScope={setScope} openProject={openProject} create={create} />;
+    hasSchedules={plugins.includes("plug.schedules")} hasSubscriptions={plugins.includes("plug.subscriptions")} needsYou={needsYou} go={go} inspect={inspect} setScope={setScope} openProject={openProject} create={create} />;
 
   const header = (
     <header className="flex h-12 shrink-0 items-center gap-2 border-b border-border px-3 desk:px-5">
@@ -649,7 +655,7 @@ function Shell({
           ["Decide", <Hand key="i" />, view?.name === "decisions", () => go({ name: "decisions" }), needsYou],
           [tasksLabel, <Columns3 key="i" />, view?.name === "work", () => go({ name: "work", mode: view?.name === "work" ? view.mode : "board" }), 0],
           ["Projects", <Layers key="i" />, sheet === "projects" || !!route.project, () => setSheet("projects"), 0],
-          ["More", <Menu key="i" />, sheet === "more" || ["releases", "admin", "surface", "activity", "automations"].includes(view?.name ?? ""), () => setSheet("more"), 0],
+          ["More", <Menu key="i" />, sheet === "more" || ["releases", "admin", "surface", "activity", "automations", "schedules"].includes(view?.name ?? ""), () => setSheet("more"), 0],
         ] as const
       ).map(([label, icon, active, onClick, count]) => (
         <button
@@ -818,6 +824,7 @@ function Shell({
                     />
                     <NavItem icon={<Activity />} label="Activity" active={view?.name === "activity"} onClick={() => go({name: "activity"})} />
                     {plugins.includes("plug.subscriptions") && <NavItem icon={<Workflow />} label="Automations" active={view?.name === "automations"} onClick={() => go({name: "automations"})} />}
+                    {plugins.includes("plug.schedules") && <NavItem icon={<CalendarClock />} label="Schedules" active={view?.name === "schedules"} onClick={() => go({name: "schedules"})} />}
                     <GroupLabel>Workspace tools</GroupLabel>
                     {workspaceTools(true)}
                     {spaces.length > 1 && (

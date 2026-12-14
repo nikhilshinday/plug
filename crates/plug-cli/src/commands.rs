@@ -631,6 +631,7 @@ pub async fn execute(
         }
         Command::Obligation(cmd) => obligation(client, cmd, dry).await,
         Command::Skill(cmd) => crate::skill::execute(client, cmd, json_output).await,
+        Command::Schedule(cmd) => crate::schedules::execute(client, cmd, dry).await,
         Command::Subscription(cmd) => {
             const ID: &str = "plug.subscriptions";
             if !client.plugins().await?["plugins"]

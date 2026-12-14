@@ -27,6 +27,7 @@ members = [
     "crates/plug-capability-api",
     "crates/plug-plugin-agents",
     "crates/plug-plugin-subscriptions",
+    "crates/plug-plugin-schedules",
     "crates/plug-plugin-editorial-guard",
     "crates/plugd",
     "crates/plug-cli",

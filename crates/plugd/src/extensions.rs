@@ -1,12 +1,17 @@
 use super::Failure;
-use plug_capability_api::agents::{AgentManagement, AgentMessaging};
-use plug_net::Config;
+use plug_capability_api::{
+    agents::{AgentManagement, AgentMessaging, BridgeSessionId, BridgeTarget},
+    notify::Notification,
+};
+use plug_model::{ApiError, Revision};
+use plug_net::{Config, PluginRequestContext};
 use plug_plugin_agents::AgentsPlugin;
 use plug_plugin_editorial_guard::{
     EditorialGuardPlugin, GuardMode, LlmPolicyConfig, OpenAiEndpointConfig,
 };
 use plug_plugin_paseo::PaseoProvider;
-use plug_plugin_subscriptions::SubscriptionsPlugin;
+use plug_plugin_schedules::SchedulesPlugin;
+use plug_plugin_subscriptions::{BridgeSource, SubscriptionsPlugin};
 use std::{collections::BTreeMap, fs, path::PathBuf, sync::Arc};
 
 #[derive(clap::Args)]
@@ -23,6 +28,9 @@ pub(super) struct ExtensionOptions {
     /// Disable expression-based subscriptions and their delivery worker.
     #[arg(long, env = "PLUG_NO_SUBSCRIPTIONS")]
     no_subscriptions: bool,
+    /// Disable scheduled principal notifications and their delivery worker.
+    #[arg(long, env = "PLUG_NO_SCHEDULES")]
+    no_schedules: bool,
     /// Omit the editorial guard and its HTTP and query endpoints.
     #[arg(long, env = "PLUG_NO_EDITORIAL_GUARD")]
     no_editorial_guard: bool,
@@ -63,6 +71,22 @@ pub(super) struct ExtensionOptions {
     #[arg(long, env = "PLUG_POLICY_FAIL_OPEN")]
     policy_fail_open: Option<bool>,
 }
+struct ScheduleBridge(Arc<SchedulesPlugin>);
+
+#[async_trait::async_trait]
+impl BridgeSource for ScheduleBridge {
+    async fn poll(
+        &self,
+        c: &PluginRequestContext<'_>,
+        target: &BridgeTarget,
+        session: &BridgeSessionId,
+        queued: Option<&str>,
+        base: Revision,
+    ) -> Result<Option<Notification>, ApiError> {
+        self.0.bridge_poll(c, target, session, queued, base).await
+    }
+}
+
 impl ExtensionOptions {
     pub(super) fn mount(self, cfg: &mut Config) -> Result<(), Failure> {
         if !self.no_skills {
@@ -82,8 +106,21 @@ impl ExtensionOptions {
         );
         cfg.extra_graph_plugins.push(agents.clone());
         cfg.plugin_extensions.push(agents.clone());
+        let schedules = (!self.no_schedules).then(|| {
+            let plugin = Arc::new(
+                SchedulesPlugin::new(agents.clone(), Arc::new(plug_std::cel::CelEvaluator))
+                    .with_bridge(!self.no_subscriptions),
+            );
+            cfg.extra_graph_plugins.push(plugin.clone());
+            cfg.plugin_extensions.push(plugin.clone());
+            plugin
+        });
         if !self.no_subscriptions {
-            let plugin = Arc::new(SubscriptionsPlugin::new(vec![agents]));
+            let mut plugin = SubscriptionsPlugin::new(vec![agents]);
+            if let Some(schedules) = schedules {
+                plugin = plugin.with_bridge_source("agent", Arc::new(ScheduleBridge(schedules)));
+            }
+            let plugin = Arc::new(plugin);
             cfg.extra_graph_plugins.push(plugin.clone());
             cfg.extra_hook_plugins.push(plugin.clone());
             cfg.plugin_extensions.push(plugin);

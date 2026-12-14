@@ -1,7 +1,7 @@
 use super::*;
 use std::time::Duration;
 
-async fn poll(
+pub(super) async fn poll(
     client: &reqwest::Client,
     base: &str,
     host: &str,
@@ -21,7 +21,7 @@ async fn poll(
         .await
         .unwrap()
 }
-async fn result(response: reqwest::Response) -> Value {
+pub(super) async fn result(response: reqwest::Response) -> Value {
     let status = response.status();
     let data = response.json::<Value>().await.unwrap();
     assert!(status.is_success(), "{status}: {data}");

@@ -44,18 +44,25 @@ async fn ontology(r: &dyn StorageReader) -> Result<Arc<OntologyDocument>, ApiErr
         .ok_or_else(|| invalid("missing ontology"))
 }
 use bridge::BridgeDelivery;
+pub use bridge::BridgeSource;
 use plug_capability_api::notify::{
     DeliveryOutcome, DeliveryRequest, Notification, NotificationSink, ReplyTarget,
 };
 #[derive(Clone, Default)]
 pub struct SubscriptionsPlugin {
     wake: Arc<Notify>,
+    bridge_source: Option<(String, Arc<dyn BridgeSource>)>,
     sinks: BTreeMap<String, Arc<dyn NotificationSink>>,
 }
 impl SubscriptionsPlugin {
+    pub fn with_bridge_source(mut self, sink: &str, source: Arc<dyn BridgeSource>) -> Self {
+        self.bridge_source = Some((sink.into(), source));
+        self
+    }
     pub fn new(sinks: Vec<Arc<dyn NotificationSink>>) -> Self {
         Self {
             wake: Default::default(),
+            bridge_source: None,
             sinks: sinks
                 .iter()
                 .flat_map(|s| s.ids().iter().map(|id| ((*id).into(), s.clone())))

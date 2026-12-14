@@ -98,6 +98,9 @@ pub enum Command {
     /// Manage agent subscriptions and read coalesced notifications.
     #[command(subcommand)]
     Subscription(Subscription),
+    /// Schedule recurring notifications for graph principals.
+    #[command(subcommand)]
+    Schedule(crate::schedules::Schedule),
     // Compatibility spelling for clients that already use "policy guide".
     #[command(subcommand, hide = true)]
     Policy(Policy),

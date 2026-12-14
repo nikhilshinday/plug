@@ -41,7 +41,38 @@ struct Poll {
     queued: Option<String>,
 }
 
+/// Another durable producer may share the authenticated outbound polling route.
+/// The producer owns its claims, receipts and revision checks.
+#[async_trait]
+pub trait BridgeSource: Send + Sync {
+    async fn poll(
+        &self,
+        c: &PluginRequestContext<'_>,
+        target: &BridgeTarget,
+        session: &BridgeSessionId,
+        queued: Option<&str>,
+        base: Revision,
+    ) -> Result<Option<Notification>, ApiError>;
+}
+
 impl SubscriptionsPlugin {
+    async fn other_delivery(
+        &self,
+        c: &PluginRequestContext<'_>,
+        poll: &Poll,
+        base: Revision,
+    ) -> Result<Value, ApiError> {
+        let mut delivery = None;
+        if let Some((sink, source)) = &self.bridge_source
+            && self.same_sink(&poll.sink, sink)
+        {
+            delivery = source
+                .poll(c, &poll.target, &poll.session, poll.queued.as_deref(), base)
+                .await?;
+        }
+        Ok(json!({"delivery": delivery}))
+    }
+
     pub(super) async fn bridge_poll(&self, c: PluginRequestContext<'_>) -> Result<Value, ApiError> {
         let poll: Poll =
             serde_json::from_slice(&c.body).map_err(|_| invalid("invalid bridge poll"))?;
@@ -95,10 +126,10 @@ impl SubscriptionsPlugin {
                 && self.same_sink(&poll.sink, &b.sink)
                 && b.bridge.as_ref().is_some_and(|r| r.target == target)
         };
-        if let Some(id) = poll.queued {
-            let Some(b) = state.batches.get_mut(&id).filter(|b| b.expires > now) else {
-                // An acknowledged or expired batch has no receipt left to update.
-                return Ok(empty);
+        if let Some(id) = &poll.queued {
+            let Some(b) = state.batches.get_mut(id).filter(|b| b.expires > now) else {
+                drop(raw);
+                return self.other_delivery(&c, &poll, meta.head_rev).await;
             };
             if !eligible(b) {
                 return Err(denied());
@@ -129,7 +160,8 @@ impl SubscriptionsPlugin {
             .filter(|b| eligible(b) && b.bridge.as_ref().is_some_and(|r| r.claimed_by.is_none()))
             .collect::<Vec<_>>();
         if pending.is_empty() {
-            return Ok(empty);
+            drop(raw);
+            return self.other_delivery(&c, &poll, meta.head_rev).await;
         }
         pending.sort_by_key(|b| b.inbox_seq);
         let doc = ontology(raw.as_ref()).await?;
@@ -193,6 +225,6 @@ impl SubscriptionsPlugin {
                 .await?;
             return Ok(json!({"delivery":batch.request}));
         }
-        Ok(empty)
+        self.other_delivery(&c, &poll, meta.head_rev).await
     }
 }

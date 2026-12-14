@@ -440,11 +440,16 @@ test("zero exit without matching CLI acceptance leaves the handoff unconfirmed",
   assert.ok(!(await readdir(root)).some(f => f.endsWith(".queued")));
 });
 
-for (const change of ["disabled", "stopped", "space", "server", "retiring", "rotated"] as const) {
+for (const change of ["disabled", "stopped", "space", "server", "retiring", "rotated", "host changed", "host unavailable"] as const) {
   test(`a route change while recording acceptance defers the confirmation (${change})`, async t => {
     const { bridge, store, runtime, config, record, sent } = await setup(t);
     const stop = bridge.start();
     t.after(stop);
+    let currentHost: string | Error = "forge";
+    runtime.hostId = async () => {
+      if (currentHost instanceof Error) throw currentHost;
+      return currentHost;
+    };
     const reports: { session: string; queued?: string }[] = [];
     t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
       const poll = JSON.parse(init.body as string);
@@ -461,6 +466,8 @@ for (const change of ["disabled", "stopped", "space", "server", "retiring", "rot
         case "server": config.plugServerUrl = "https://other.invalid"; break;
         case "retiring": await store.save({ ...record, phase: "revoking" }); break;
         case "rotated": await store.save({ ...record, mintedAtMs: record.mintedAtMs + 1 }); break;
+        case "host changed": currentHost = "laptop"; break;
+        case "host unavailable": currentHost = new Error("daemon stopped"); break;
       }
     });
     await bridge.tick();
@@ -472,6 +479,7 @@ for (const change of ["disabled", "stopped", "space", "server", "retiring", "rot
     config.enabled = true;
     config.spaceId = record.spaceId;
     config.plugServerUrl = record.plugServerUrl;
+    currentHost = "forge";
     await new Bridge(store, async () => config, runtime).tick();
     assert.deepEqual(reports.map(r => r.queued), [undefined, notice.delivery_id]);
     assert.equal(reports[1].session, reports[0].session);
@@ -521,3 +529,62 @@ for (const [reason, response] of [
     assert.equal(sent.length, 1);
   });
 }
+
+for (const failure of ["host changed", "host unavailable"] as const) {
+  test(`a ${failure} before recovering an unsaved receipt defers both persistence and confirmation`, async t => {
+    const { bridge, store, runtime, record, sent } = await setup(t);
+    let host: string | Error = "forge";
+    runtime.hostId = async () => {
+      if (host instanceof Error) throw host;
+      return host;
+    };
+    const disk = t.mock.method(store, "saveReceipt", async () => { throw new Error("disk full"); });
+    t.mock.method(console, "warn", () => {});
+    const reports: (string | undefined)[] = [];
+    t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+      reports.push(JSON.parse(init.body as string).queued);
+      if (reports.length === 2) throw new Error("network down");
+      return Response.json({ delivery: reports.length === 1 ? notice : null });
+    });
+    await bridge.tick();
+    disk.mock.restore();
+    const save = t.mock.method(store, "saveReceipt");
+    const load = store.load.bind(store);
+    const switcher = t.mock.method(store, "load", async (...args: Parameters<typeof load>) => {
+      host = failure === "host changed" ? "laptop" : new Error("daemon stopped");
+      return load(...args);
+    });
+    await bridge.tick();
+    switcher.mock.restore();
+    assert.equal(save.mock.callCount(), 0);
+    assert.deepEqual(reports, [undefined, notice.delivery_id]);
+    host = "forge";
+    await bridge.tick();
+    assert.equal(save.mock.callCount(), 1);
+    assert.deepEqual(reports, [undefined, notice.delivery_id, notice.delivery_id]);
+    assert.equal((await store.scan()).receipts.size, 0);
+    assert.equal(sent.length, 1);
+    assert.equal(record.paseoAgentId, "exact");
+  });
+}
+
+test("a deleted binding discards its in-memory receipt on the next tick", async t => {
+  const { bridge, store, record, sent } = await setup(t);
+  const disk = t.mock.method(store, "saveReceipt", async () => { throw new Error("disk full"); });
+  t.mock.method(console, "warn", () => {});
+  const reports: (string | undefined)[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    reports.push(JSON.parse(init.body as string).queued);
+    if (reports.length === 2) throw new Error("network down");
+    return Response.json({ delivery: reports.length === 1 ? notice : null });
+  });
+  await bridge.tick();
+  disk.mock.restore();
+  await store.removeRecord(record.paseoAgentId);
+  await bridge.tick();
+  // Even if the exact old record reappears later, the deleted binding's unsaved receipt is gone.
+  await store.save(record);
+  await bridge.tick();
+  assert.deepEqual(reports, [undefined, notice.delivery_id, undefined]);
+  assert.equal(sent.length, 1);
+});

@@ -67,7 +67,12 @@ export class Bridge {
       const byAgent = new Map(all.map(r => [r.paseoAgentId, r]));
       for (const [key, pending] of this.unsaved) {
         const current = byAgent.get(pending.agentId);
-        if (pending.expiresAtMs <= Date.now() ||
+        let removed = false;
+        if (!current) {
+          try { removed = (await this.store.load(pending.agentId)) === null; }
+          catch { /* Keep the last copy while the binding file is unreadable. */ }
+        }
+        if (pending.expiresAtMs <= Date.now() || removed ||
             (current && (current.phase !== "active" || receiptKey(current) !== key))) {
           this.unsaved.delete(key);
         }
@@ -113,10 +118,15 @@ export class Bridge {
     return new Map<string, Presence>();
   }
 
-  private async isCurrent(record: AgentRecord) {
+  private async isCurrent(record: AgentRecord, verifyHost = false) {
     const current = await this.store.load(record.paseoAgentId);
-    return current !== null && receiptKey(current) === receiptKey(record) &&
-      !!active(current, await this.settings()) && !this.stopped;
+    if (current === null || receiptKey(current) !== receiptKey(record) ||
+        !active(current, await this.settings()) || this.stopped) {
+      return false;
+    }
+    if (!verifyHost) return true;
+    try { return await this.runtime.hostId() === record.runtimeHostId; }
+    catch { return false; }
   }
 
   private async persist(record: AgentRecord, receipt: QueueReceipt) {
@@ -142,8 +152,8 @@ export class Bridge {
         throw new Error("Invalid agent credential.");
       }
       // Both discovery and recording a queue receipt can outlive the route.
-      // Recheck it at dispatch, including for the first confirmation.
-      if (!(await this.isCurrent(record))) return undefined;
+      // Recheck it at dispatch, including the local host for confirmations.
+      if (!(await this.isCurrent(record, receipt !== undefined))) return undefined;
       const result = await fetch(url, {
         method: "POST", signal: AbortSignal.timeout(5000), redirect: "error",
         headers: { "Content-Type": "application/json", "Plug-RPC": "1", Authorization: "Bearer " + token },
@@ -167,7 +177,7 @@ export class Bridge {
       // Storage can recover before the network. Make the receipt restart-safe
       // before the next confirmation attempt, without rewriting durable receipts.
       if (this.unsaved.has(receiptKey(record))) {
-        if (!(await this.isCurrent(record))) return;
+        if (!(await this.isCurrent(record, true))) return;
         await this.persist(record, previous);
       }
       return confirm(previous);

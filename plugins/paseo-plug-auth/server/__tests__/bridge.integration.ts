@@ -32,7 +32,10 @@ test("disabling after acceptance defers confirmation until restart without a sec
 test("disk recovery before restart preserves an accepted handoff during a network outage",
   { timeout: 30000 }, t => checkHandoff(t, "diskRecovery"));
 
-type Scenario = "restart" | "diskRecovery" | "mismatch" | "disabled" | "hostSwitch" | "disabledAfterClaim" | "disabledAfterAcceptance";
+test("a host switch after acceptance defers confirmation until the original host returns",
+  { timeout: 30000 }, t => checkHandoff(t, "hostSwitchAfterAcceptance"));
+
+type Scenario = "restart" | "diskRecovery" | "mismatch" | "disabled" | "hostSwitch" | "hostSwitchAfterAcceptance" | "disabledAfterClaim" | "disabledAfterAcceptance";
 async function checkHandoff(t: TestContext, scenario: Scenario) {
   const root = await mkdtemp(join(tmpdir(), "plug-bridge-test-"));
   const key = join(root, "admin");
@@ -134,6 +137,20 @@ async function checkHandoff(t: TestContext, scenario: Scenario) {
     config.enabled = true;
     await forge.restart().tick();
     assert.equal((await audit()).reason, "bridge_indeterminate");
+  } else if (scenario === "hostSwitchAfterAcceptance") {
+    const queue = forge.cli.runtime.queue.bind(forge.cli.runtime);
+    const switched = t.mock.method(forge.cli.runtime, "queue", async (...args: Parameters<typeof queue>) => {
+      await queue(...args);
+      await forge.cli.setHost("laptop");
+    });
+    await forge.bridge.tick();
+    switched.mock.restore();
+    assert.deepEqual(await forge.cli.sent(), ["same-agent"]);
+    assert.equal((await audit()).reason, "bridge_indeterminate");
+    assert.equal((await receiptFiles()).length, 1);
+    await forge.cli.setHost("forge");
+    await forge.restart().tick();
+    assert.equal((await audit()).status, "queued_in_sink");
   } else if (scenario === "hostSwitch") {
     // Both hosts list the same agent ID. Change the CLI's daemon while
     // reading the inventory, before the first claim could reach Plug.

@@ -2,6 +2,7 @@ mod args;
 mod commands;
 mod graph;
 mod output;
+mod schedules;
 mod skill;
 
 use args::Command;

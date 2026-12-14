@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+async-trait.workspace = true
+plug-plugin-schedules = { path = "../plug-plugin-schedules" }
 plug-capability-api.workspace = true
 plug-plugin-skills = { path = "../plug-plugin-skills" }
 plug-plugin-agents = { path = "../plug-plugin-agents" }

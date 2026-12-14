@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Activity, Bot, Workflow, Cable, ChevronDown, ChevronRight, Columns3, Flag, Folder, GitPullRequest, Hand, Layers, Plus, Wrench } from "lucide-react";
+import { Activity, Bot, Workflow, CalendarClock, Cable, ChevronDown, ChevronRight, Columns3, Flag, Folder, GitPullRequest, Hand, Layers, Plus, Wrench } from "lucide-react";
 import type { GraphNode, Session } from "../api/types";
 import { cn } from "../lib/utils";
 import { field, nameOf, related, typeLabel, type Graph } from "../model";
@@ -381,8 +381,8 @@ export function ProjectTree({
   );
 }
 
-export function Sidebar({ side = "left", hasAgents, hasSubscriptions, graph, session, view, route, spacePicker, tools, orphanMilestones, needsYou, inspect, go, setScope, openProject, create }: {
-  side?: "left" | "right"; hasAgents: boolean; hasSubscriptions: boolean; graph: Graph | null; session: Session; view?: View; route: Route; spacePicker: React.ReactNode;
+export function Sidebar({ side = "left", hasAgents, hasSubscriptions, hasSchedules, graph, session, view, route, spacePicker, tools, orphanMilestones, needsYou, inspect, go, setScope, openProject, create }: {
+  side?: "left" | "right"; hasAgents: boolean; hasSubscriptions: boolean; hasSchedules: boolean; graph: Graph | null; session: Session; view?: View; route: Route; spacePicker: React.ReactNode;
   tools: React.ReactNode; orphanMilestones: GraphNode[]; needsYou: number; inspect: Work["inspect"];
   go: (view: View) => void; setScope: (scope: Partial<Pick<Route, "project" | "milestone">>) => void;
   openProject: (id: string, tab?: ProjectTab, milestone?: string) => void; create: Work["create"];
@@ -422,6 +422,7 @@ export function Sidebar({ side = "left", hasAgents, hasSubscriptions, graph, ses
           <NavItem icon={<Activity />} label="Activity" active={view?.name === "activity"} onClick={() => go({name: "activity"})} />
           {hasAgents && <NavItem icon={<Bot />} label="Agents" active={view?.name === "agents"} onClick={() => go({name: "agents"})} />}
           {hasSubscriptions && <NavItem icon={<Workflow />} label="Automations" active={view?.name === "automations"} onClick={() => go({name: "automations"})} />}
+          {hasSchedules && <NavItem icon={<CalendarClock />} label="Schedules" active={view?.name === "schedules"} onClick={() => go({name: "schedules"})} />}
           <NavItem
             icon={<GitPullRequest />}
             label="Releases & Milestones"

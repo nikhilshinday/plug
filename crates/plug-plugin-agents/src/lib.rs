@@ -404,8 +404,25 @@ impl PluginExtension for AgentsPlugin {
         .await
     }
     async fn query(&self, c: PluginQueryContext<'_>) -> Result<Value, ApiError> {
-        let view = c.kernel.authorized_snapshot(c.actor, c.space_id).await?;
-        let meta = view.space_meta().await?;
+        let needs_raw = matches!(c.name, "hosts" | "lifecycle" | "directory");
+        let (view, raw, meta) = {
+            let mut attempt = 0;
+            loop {
+                let view = c.kernel.authorized_snapshot(c.actor, c.space_id).await?;
+                let meta = view.space_meta().await?;
+                if !needs_raw {
+                    break (view, None, meta);
+                }
+                let raw = c.kernel.storage().snapshot(c.space_id).await?;
+                if raw.space_meta().await?.head_rev == meta.head_rev {
+                    break (view, Some(raw), meta);
+                }
+                attempt += 1;
+                if attempt >= 4 {
+                    return Err(ApiError::new(ErrorCode::WriteConflict, "directory changed"));
+                }
+            }
+        };
         let doc = view
             .get_ontology_arc(meta.ontology_rev)
             .await?
@@ -416,7 +433,7 @@ impl PluginExtension for AgentsPlugin {
             actor: c.actor,
             reader: &view,
             ontology: Some(&doc),
-            vars: Default::default(),
+            vars: [("params".into(), c.params.clone())].into(),
             now_ms: SystemClock.now_ms(),
         };
         match c.name {
@@ -471,10 +488,7 @@ impl PluginExtension for AgentsPlugin {
                 let can_spawn = self.allowed(&cfg.spawn_when, &ctx).await;
                 let can_manage = self.allowed(&cfg.manage_when, &ctx).await;
                 let privileged = allow || can_spawn || can_manage;
-                let raw = c.kernel.storage().snapshot(c.space_id).await?;
-                if raw.space_meta().await?.head_rev != meta.head_rev {
-                    return Err(ApiError::new(ErrorCode::WriteConflict, "directory changed"));
-                }
+                let raw = raw.expect("raw snapshot captured");
                 if c.name == "hosts" {
                     let mut hosts = Vec::new();
                     if privileged {

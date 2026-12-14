@@ -102,6 +102,7 @@ impl SubscriptionsPlugin {
                 snapshot: raw.as_ref(),
                 view: &view,
                 subscriber: own,
+                credential,
                 sink: sink.as_ref(),
                 target: &target,
                 session: &poll.session,
@@ -134,8 +135,8 @@ impl SubscriptionsPlugin {
                 && self.same_sink(&poll.sink, &b.sink)
                 && b.bridge.as_ref().is_some_and(|r| r.target == target)
         };
-        if let Some(id) = poll.queued {
-            let Some(b) = state.batches.get_mut(&id).filter(|b| b.expires > now) else {
+        if let Some(id) = &poll.queued {
+            let Some(b) = state.batches.get_mut(id).filter(|b| b.expires > now) else {
                 // An acknowledged or expired batch has no receipt left to update.
                 return Ok(empty);
             };

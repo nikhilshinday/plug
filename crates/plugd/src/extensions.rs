@@ -6,6 +6,7 @@ use plug_plugin_editorial_guard::{
     EditorialGuardPlugin, GuardMode, LlmPolicyConfig, OpenAiEndpointConfig,
 };
 use plug_plugin_paseo::PaseoProvider;
+use plug_plugin_schedules::SchedulesPlugin;
 use plug_plugin_subscriptions::SubscriptionsPlugin;
 use plug_plugin_work_dispatch::WorkDispatchPlugin;
 use std::{collections::BTreeMap, fs, path::PathBuf, sync::Arc};
@@ -24,6 +25,9 @@ pub(super) struct ExtensionOptions {
     /// Disable expression-based subscriptions and their delivery worker.
     #[arg(long, env = "PLUG_NO_SUBSCRIPTIONS")]
     no_subscriptions: bool,
+    /// Disable scheduled principal notifications and their delivery worker.
+    #[arg(long, env = "PLUG_NO_SCHEDULES")]
+    no_schedules: bool,
     /// Disable ontology-configured ready work dispatch.
     #[arg(long, env = "PLUG_NO_WORK_DISPATCH")]
     no_work_dispatch: bool,
@@ -87,6 +91,15 @@ impl ExtensionOptions {
         );
         cfg.extra_graph_plugins.push(agents.clone());
         cfg.plugin_extensions.push(agents.clone());
+        let schedules = (!self.no_schedules).then(|| {
+            let plugin = Arc::new(
+                SchedulesPlugin::new(agents.clone(), Arc::new(plug_std::cel::CelEvaluator))
+                    .with_bridge(!self.no_subscriptions),
+            );
+            cfg.extra_graph_plugins.push(plugin.clone());
+            cfg.plugin_extensions.push(plugin.clone());
+            plugin
+        });
         let dispatch = (!self.no_work_dispatch).then(|| {
             let mut plugin =
                 WorkDispatchPlugin::new(agents.clone(), Arc::new(plug_std::cel::CelEvaluator));
@@ -101,8 +114,11 @@ impl ExtensionOptions {
         });
         if !self.no_subscriptions {
             let mut subscriptions = SubscriptionsPlugin::new(vec![agents]);
-            if let Some(source) = dispatch {
-                subscriptions = subscriptions.with_bridge_source(source);
+            if let Some(schedules) = schedules {
+                subscriptions = subscriptions.with_bridge_source(schedules);
+            }
+            if let Some(dispatch) = dispatch {
+                subscriptions = subscriptions.with_bridge_source(dispatch);
             }
             let plugin = Arc::new(subscriptions);
             cfg.extra_graph_plugins.push(plugin.clone());

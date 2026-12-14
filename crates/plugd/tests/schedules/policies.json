@@ -1,0 +1,20 @@
+{
+  "plug.schedules": {
+    "list_all_when": "has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && (p.type == \"human\" && p.fields.role == \"admin\" || p.type == \"agent\" && p.fields.role == \"coordinator\"))",
+    "manage_when": "has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && ((p.type == \"human\" && p.fields.role == \"admin\" || p.type == \"agent\" && p.fields.role == \"coordinator\") || (p.type == \"human\" && node_get(target_id) != null && node_get(target_id).type == \"agent\" && (has_edge(target_id,\"delegated_by\",p.id) || ancestors(target_id,[\"assigned_to\",\"parent_project\"],16).exists(project,has_edge(project,\"human_manager\",p.id))))))"
+  },
+  "std.cel": {
+    "policies": [
+      {
+        "id": "schedule_commands",
+        "effect": "permit",
+        "when": "action == \"plugin_command\" && command.plugin_id == \"plug.schedules\" && command.name in [\"schedule.create\",\"schedule.update\",\"schedule.pause\",\"schedule.resume\",\"schedule.delete\",\"schedule.run_once\"] && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && p.type in [\"agent\",\"human\"])"
+      },
+      {
+        "id": "schedule_worker_checkpoint",
+        "effect": "permit",
+        "when": "action == \"plugin_command\" && command.plugin_id == \"plug.schedules\" && command.name == \"checkpoint\" && actor.authentication_plugin == \"kernel.system\" && actor.id == \"system:plug-schedules\""
+      }
+    ]
+  }
+}

@@ -1426,6 +1426,31 @@
           "when": "action == \"plugin_command\" && command.plugin_id == \"plug.subscriptions\" && command.name == \"checkpoint\" && actor.authentication_plugin == \"kernel.system\" && actor.id == \"system:plug-subscriptions\""
         },
         {
+          "id": "schedule_commands",
+          "effect": "permit",
+          "when": "action == \"plugin_command\" && command.plugin_id == \"plug.schedules\" && command.name in [\"schedule.create\",\"schedule.update\",\"schedule.pause\",\"schedule.resume\",\"schedule.delete\",\"schedule.run_once\"] && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && p.type in [\"agent\",\"human\"])"
+        },
+        {
+          "id": "schedule_worker_checkpoint",
+          "effect": "permit",
+          "when": "action == \"plugin_command\" && command.plugin_id == \"plug.schedules\" && command.name == \"checkpoint\" && actor.authentication_plugin == \"kernel.system\" && actor.id == \"system:plug-schedules\""
+        },
+        {
+          "id": "agent_lifecycle",
+          "effect": "permit",
+          "when": "action == \"plugin_command\" && command.plugin_id == \"plug.agents\" && command.name in [\"agent.spawn\", \"agent.stop\", \"agent.archive\"] && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.type == \"human\" && p.fields.active && p.fields.role == \"admin\")"
+        },
+        {
+          "id": "manager_worker_spawn",
+          "effect": "permit",
+          "when": "has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.type == \"agent\" && p.fields.active && edge_count(p.id, \"in\", \"agent_manager\") > 0 && ((action == \"plugin_command\" && command.plugin_id == \"plug.agents\" && command.name == \"agent.spawn\" && !has(command.params.agent_node_id) && has(command.params.spec) && command.params.spec.role == \"worker\" && has(command.params.spec.project_id) && command.params.spec.project_id != null && ([command.params.spec.project_id] + ancestors(command.params.spec.project_id, [\"parent_project\"], 16)).exists(project, has_edge(project, \"agent_manager\", p.id))) || (action == \"create_node\" && node != null && node.type == \"agent\" && node.fields.role == \"worker\" && !has(node.fields.paseo_agent_id))))"
+        },
+        {
+          "id": "agent_lifecycle_checkpoint",
+          "effect": "permit",
+          "when": "actor.authentication_plugin == \"kernel.system\" && actor.id == \"system:plug-agents\" && ((action == \"plugin_command\" && command.plugin_id == \"plug.agents\" && command.name == \"checkpoint\") || (action == \"patch_node\" && node != null && node.type == \"agent\" && changed_fields.all(f, f in [\"paseo_agent_id\", \"active\"])))"
+        },
+        {
           "id": "human_project_delete_and_dismiss",
           "effect": "forbid",
           "when": "((action == \"delete_node\" && before.type == \"project\") || (action == \"plugin_command\" && command.plugin_id == \"std.obligations\" && command.name == \"obligation.dismiss\")) && !(has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.type == \"human\" && p.fields.active && p.fields.role in [\"admin\",\"member\"]))"
@@ -1651,6 +1676,10 @@
         }
       ]
     },
+    "plug.schedules": {
+      "list_all_when": "has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && (p.type == \"human\" && p.fields.role == \"admin\" || p.type == \"agent\" && p.fields.role == \"coordinator\"))",
+      "manage_when": "has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && ((p.type == \"human\" && p.fields.role == \"admin\" || p.type == \"agent\" && p.fields.role == \"coordinator\") || (p.type == \"human\" && node_get(target_id) != null && node_get(target_id).type == \"agent\" && (has_edge(target_id,\"delegated_by\",p.id) || ancestors(target_id,[\"assigned_to\",\"parent_project\"],16).exists(project,has_edge(project,\"human_manager\",p.id))))))"
+    },
     "plug.agents": {
       "bindings": [
         {
@@ -1661,7 +1690,10 @@
           "id_field": "paseo_agent_id"
         }
       ],
-      "directory_when": "has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && (p.type == \"human\" && p.fields.role == \"admin\" || p.type == \"agent\" && p.fields.role == \"coordinator\"))"
+      "directory_when": "has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && (p.type == \"human\" && p.fields.role == \"admin\" || p.type == \"agent\" && p.fields.role == \"coordinator\"))",
+      "spawn_when": "has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && ((p.type == \"human\" && p.fields.role == \"admin\") || (p.type == \"agent\" && edge_count(p.id, \"in\", \"agent_manager\") > 0 && (!has(params.spec) || (!has(params.agent_node_id) && params.spec.role == \"worker\" && has(params.spec.project_id) && params.spec.project_id != null && ([params.spec.project_id] + ancestors(params.spec.project_id, [\"parent_project\"], 16)).exists(project, has_edge(project, \"agent_manager\", p.id)))))))",
+      "manage_when": "has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.type == \"human\" && p.fields.active && p.fields.role == \"admin\")",
+      "project_edge": "assigned_to"
     }
   }
 }

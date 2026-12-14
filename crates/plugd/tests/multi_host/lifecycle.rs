@@ -432,3 +432,249 @@ esac
         "spawn\nstop\narchive\n"
     );
 }
+
+#[tokio::test]
+async fn buildbetter_manager_receives_ready_work_and_spawns_scoped_worker_alongside_schedules() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(
+        tmp.path().join("ontology.json"),
+        include_bytes!("../../../../ontologies/buildbetter-v2.json"),
+    )
+    .unwrap();
+    let (_daemon, base) = launch(
+        tmp.path(),
+        &["--no-skills", "--no-editorial-guard", "--no-paseo"],
+    )
+    .await;
+    let admin = authenticated_client(&fs::read_to_string(tmp.path().join("admin.key")).unwrap());
+    let mut f = Fixture {
+        _daemon,
+        base,
+        client: admin.clone(),
+    };
+    let link = |from: &Value, kind: &str, to: &Value| {
+        json!({"op":"link_edge","from":from,"kind":kind,"to":{"kind":"local","value":to}})
+    };
+    let host_owner = f
+        .create_node(
+            "agent",
+            json!({"name":"North Bridge","role":"observer","active":true,"paseo_agent_id":"north/bridge"}),
+        )
+        .await;
+    let host_tok = f
+        .rpc(
+            "auth.api_key.mint",
+            json!({"actor_id":"bridge:north","principal_node_id":host_owner}),
+        )
+        .await;
+    let host_client = authenticated_client(host_tok["token"].as_str().unwrap());
+
+    let manager = f
+        .create_node(
+            "agent",
+            json!({"name":"Proj Manager","role":"coordinator","active":true,"paseo_agent_id":"north/manager-1"}),
+        )
+        .await;
+    let manager_tok = f
+        .rpc(
+            "auth.api_key.mint",
+            json!({"actor_id":"key:manager","principal_node_id":manager}),
+        )
+        .await;
+    let manager_client = authenticated_client(manager_tok["token"].as_str().unwrap());
+
+    let project = f
+        .create_node("project", json!({"name":"Managed Project","archived":false}))
+        .await;
+    let other_project = f
+        .create_node("project", json!({"name":"Other Project","archived":false}))
+        .await;
+    f.rpc(
+        "tx.apply",
+        json!({"changeset":{"ops":[link(&project, "agent_manager", &manager)]}}),
+    )
+    .await;
+
+    // 1. Host advertises spawn capabilities on north.
+    let caps = json!({
+        "session":"sess-bb",
+        "capabilities":{
+            "host_id":"north",
+            "provider":"paseo",
+            "display_name":"North",
+            "workspaces":[{"id":"ws-main","title":"Main"}],
+            "allowed_roles":["worker","coordinator"],
+            "providers":[{"id":"codex","models":[{"id":"gpt-6.3-astra","thinking_options":["max"]}]}],
+            "supports_spawn":true,
+            "supports_stop":true,
+            "supports_archive":true,
+            "observed_at_ms":1
+        }
+    });
+    ok(post(&f, &host_client, "capabilities", caps)).await;
+
+    // 2. Ready task in managed project dispatches to manager via unified BridgeSource.
+    let task = f
+        .create_node(
+            "task",
+            json!({"title":"Ship feature","priority":1,"kind":"task","labels":[]}),
+        )
+        .await;
+    f.rpc(
+        "tx.apply",
+        json!({"changeset":{"ops":[link(&task, "in_project", &project)]}}),
+    )
+    .await;
+    f.client = manager_client.clone();
+    success(f.command("plug.work_dispatch", "dispatch.evaluate", json!({}))).await;
+
+    let poll_url = f.url("plugins/plug.subscriptions/bridge/poll");
+    let bridge_poll = |queued: Option<&str>| {
+        let client = manager_client.clone();
+        let url = poll_url.clone();
+        let mut body = json!({
+            "sink":"agent",
+            "target":{"provider":"paseo","host_id":"north","runtime_agent_id":"manager-1"},
+            "session":"mgr-sess",
+            "presence":"idle"
+        });
+        if let Some(id) = queued {
+            body["queued"] = json!(id);
+        }
+        async move {
+            for _ in 0..5 {
+                let res = client
+                    .post(&url)
+                    .header("Plug-RPC", "1")
+                    .json(&body)
+                    .send()
+                    .await
+                    .unwrap();
+                if res.status() == 409 {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    continue;
+                }
+                return res
+                    .error_for_status()
+                    .unwrap()
+                    .json::<Value>()
+                    .await
+                    .unwrap();
+            }
+            panic!("bridge poll stayed conflicted");
+        }
+    };
+
+    let mut work_delivery = Value::Null;
+    for _ in 0..40 {
+        let res = bridge_poll(None).await;
+        if !res["delivery"].is_null() {
+            work_delivery = res["delivery"].clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        work_delivery["subscription_id"],
+        "ready-task-to-project-manager"
+    );
+    assert_eq!(work_delivery["node_ids"], json!([task]));
+    // Confirm bridge receipt for the work dispatch.
+    bridge_poll(work_delivery["delivery_id"].as_str()).await;
+
+    // 3. Manager discovers spawnable hosts and spawns a scoped worker for its managed project.
+    f.client = manager_client.clone();
+    let hosts = query(&f, "hosts").await;
+    assert_eq!(hosts["can_spawn"], true);
+    assert_eq!(hosts["can_manage"], false);
+    assert_eq!(hosts["hosts"][0]["host_id"], "north");
+
+    let worker_spec = |role: &str, proj: &Value| {
+        json!({
+            "host_id":"north",
+            "spec":{
+                "name":"Scoped Worker",
+                "role":role,
+                "workspace_id":"ws-main",
+                "runtime_provider":"codex",
+                "model":"gpt-6.3-astra",
+                "thinking_option_id":"max",
+                "initial_prompt":"Push the ready task forward",
+                "project_id":proj
+            }
+        })
+    };
+    // Escalations are denied: coordinator role, unmanaged project, stop/archive.
+    rejected(f.command(PLUGIN, "agent.spawn", worker_spec("coordinator", &project))).await;
+    rejected(f.command(PLUGIN, "agent.spawn", worker_spec("worker", &other_project))).await;
+
+    // Scoped worker spawn in managed project succeeds!
+    let spawned = success(f.command(PLUGIN, "agent.spawn", worker_spec("worker", &project))).await;
+    let worker_node = spawned["agent_node_id"].clone();
+    assert_eq!(spawned["status"], "pending");
+
+    // Host polls, claims, and completes spawn -> binds north/worker-99 atomically.
+    let polled = ok(post(
+        &f,
+        &host_client,
+        "commands/poll",
+        json!({"host_id":"north","provider":"paseo","session":"sess-bb"}),
+    ))
+    .await;
+    assert_eq!(polled["commands"][0]["command_id"], spawned["command_id"]);
+    ok(post(
+        &f,
+        &host_client,
+        &format!("commands/{}/complete", spawned["command_id"].as_str().unwrap()),
+        json!({
+            "session":"sess-bb",
+            "result":{
+                "status":"succeeded",
+                "host_id":"north",
+                "runtime_agent_id":"worker-99",
+                "completed_at_ms":10
+            }
+        }),
+    ))
+    .await;
+    let node = f.rpc("node.get", json!({"node_id":worker_node})).await;
+    assert_eq!(node["fields"]["paseo_agent_id"], "north/worker-99");
+    assert_eq!(node["fields"]["role"], "worker");
+
+    // Manager still cannot stop or archive even a worker it spawned.
+    rejected(f.command(PLUGIN, "agent.stop", json!({"agent_node_id":worker_node}))).await;
+    rejected(f.command(PLUGIN, "agent.archive", json!({"agent_node_id":worker_node}))).await;
+
+    // 4. Unified BridgeSource also delivers plug.schedules heartbeats to the same bridged manager.
+    success(f.command(
+        "plug.schedules",
+        "schedule.create",
+        json!({
+            "schedule_id":"mgr-heartbeat",
+            "name":"Manager Heartbeat",
+            "target_id":manager,
+            "cron":"0 * * * *",
+            "timezone":"UTC",
+            "prompt":"Run hourly review",
+            "paused":true
+        }),
+    ))
+    .await;
+    success(f.command(
+        "plug.schedules",
+        "schedule.run_once",
+        json!({"schedule_id":"mgr-heartbeat"}),
+    ))
+    .await;
+    let mut sched_delivery = Value::Null;
+    for _ in 0..40 {
+        let res = bridge_poll(None).await;
+        if !res["delivery"].is_null() {
+            sched_delivery = res["delivery"].clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(sched_delivery["subscription_id"], "mgr-heartbeat");
+    assert_eq!(sched_delivery["instruction"], "Run hourly review");
+}

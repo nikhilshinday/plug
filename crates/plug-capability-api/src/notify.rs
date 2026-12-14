@@ -151,6 +151,7 @@ pub struct BridgePoll<'a> {
     pub snapshot: &'a dyn StorageReader,
     pub view: &'a dyn StorageReader,
     pub subscriber: NodeId,
+    pub credential: &'a str,
     pub sink: &'a dyn NotificationSink,
     pub target: &'a BridgeTarget,
     pub session: &'a BridgeSessionId,

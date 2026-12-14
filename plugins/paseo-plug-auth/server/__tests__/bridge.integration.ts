@@ -54,7 +54,7 @@ async function checkHandoff(t: TestContext, scenario: Scenario) {
   const spaceId = "bridge-test";
   const doc = JSON.parse(await readFile(resolve("../../ontologies/buildbetter-v2.json"), "utf8"));
   const withHooks = scenario === "hooks" || scenario === "lostLaunch";
-  if (scenario === "lifecycle" || withHooks) {
+  if ((scenario === "lifecycle" || withHooks) && !doc.plugins["plug.agents"]?.spawn_when) {
     const patch = JSON.parse(await readFile(resolve("server/__tests__/lifecycle.fixture.json"), "utf8"));
     doc.plugins["plug.agents"] = patch["plug.agents"];
     doc.plugins["std.cel"].policies.push(...patch["std.cel"].policies);

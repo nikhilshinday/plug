@@ -107,50 +107,88 @@ impl AgentsPlugin {
             )?;
             return Ok(json!({"registered":true,"received_at_ms":now}));
         }
-        let raw = c.kernel.storage().snapshot(c.space_id).await?;
-        if raw.space_meta().await?.head_rev != meta.head_rev {
-            return Err(conflict());
-        }
         if name == "bridge/commands/poll" {
             let poll: Poll =
                 serde_json::from_slice(&c.body).map_err(|_| invalid("invalid command poll"))?;
-            verify_owner(&view, &cfg, owner.principal, &poll.host_id, &poll.provider).await?;
-            let lease = self
-                .bridges
-                .live(c.space_id, meta.incarnation, Instant::now())?
-                .into_iter()
-                .find(|l| {
-                    l.caps.host_id == poll.host_id
-                        && l.caps.provider == poll.provider
-                        && l.owner == owner
-                        && l.session == poll.session
-                })
-                .ok_or_else(denied)?;
-            let entry = next_pending(raw.as_ref(), now, Some(&poll.host_id), Some(&owner)).await?;
-            drop(raw);
-            drop(view);
-            let mut commands = Vec::new();
-            if let Some(e) = entry {
-                let available = e.route.provider == poll.provider
-                    && supports(&lease.caps, e.command.kind, e.command.spec.as_ref());
-                if claim(
-                    c.kernel,
-                    c.space_id,
-                    &e.command.command_id,
-                    Some(poll.session),
-                    available,
-                    meta.head_rev,
-                )
-                .await?
-                {
-                    commands.push(LifecycleCommand {
-                        status: LifecycleStatus::Claimed,
-                        ..e.command
-                    });
+            for attempt in 0..4 {
+                let view = c.kernel.authorized_snapshot(c.actor, c.space_id).await?;
+                let meta = view.space_meta().await?;
+                let raw = c.kernel.storage().snapshot(c.space_id).await?;
+                if raw.space_meta().await?.head_rev != meta.head_rev {
+                    if attempt < 3 {
+                        continue;
+                    }
+                    return Err(conflict());
+                }
+                let doc = view
+                    .get_ontology_arc(meta.ontology_rev)
+                    .await?
+                    .ok_or_else(denied)?;
+                let cfg = Settings::read(&doc)?;
+                let now = SystemClock.now_ms();
+                verify_owner(&view, &cfg, owner.principal, &poll.host_id, &poll.provider).await?;
+                let lease = self
+                    .bridges
+                    .live(c.space_id, meta.incarnation, Instant::now())?
+                    .into_iter()
+                    .find(|l| {
+                        l.caps.host_id == poll.host_id
+                            && l.caps.provider == poll.provider
+                            && l.owner == owner
+                            && l.session == poll.session
+                    })
+                    .ok_or_else(denied)?;
+                let entry =
+                    next_pending(raw.as_ref(), now, Some(&poll.host_id), Some(&owner)).await?;
+                drop(raw);
+                drop(view);
+                let mut commands = Vec::new();
+                if let Some(e) = entry {
+                    let available = e.route.provider == poll.provider
+                        && supports(&lease.caps, e.command.kind, e.command.spec.as_ref());
+                    match claim(
+                        c.kernel,
+                        c.space_id,
+                        &e.command.command_id,
+                        Some(poll.session.clone()),
+                        available,
+                        meta.head_rev,
+                    )
+                    .await
+                    {
+                        Ok(true) => commands.push(LifecycleCommand {
+                            status: LifecycleStatus::Claimed,
+                            ..e.command
+                        }),
+                        Ok(false) => {}
+                        Err(err) if err.code == ErrorCode::WriteConflict && attempt < 3 => continue,
+                        Err(err) => return Err(err),
+                    }
+                }
+                return Ok(json!({"commands":commands}));
+            }
+            return Err(conflict());
+        }
+        let (view, raw, cfg) = {
+            let mut attempt = 0;
+            loop {
+                let view = c.kernel.authorized_snapshot(c.actor, c.space_id).await?;
+                let meta = view.space_meta().await?;
+                let raw = c.kernel.storage().snapshot(c.space_id).await?;
+                if raw.space_meta().await?.head_rev == meta.head_rev {
+                    let doc = view
+                        .get_ontology_arc(meta.ontology_rev)
+                        .await?
+                        .ok_or_else(denied)?;
+                    let cfg = Settings::read(&doc)?;
+                    break (view, raw, cfg);
+                }
+                attempt += 1;
+                if attempt >= 4 {
+                    return Err(conflict());
                 }
             }
-            return Ok(json!({"commands":commands}));
-        }
+        };
         let id = name
             .strip_prefix("bridge/commands/")
             .and_then(|s| s.strip_suffix("/complete"))

@@ -43,6 +43,7 @@ esac
     await put("response", JSON.stringify({ agentId, status: "queued", activeTurnBehavior: "queue" }));
     return {
       runtime: new LocalPaseo(home),
+      failListing: () => rm(join(home, "agents")),
       respond: (data: string) => put("response", data),
       sent: async () => (await get("sent")).split("\n").filter(Boolean),
       message: () => get("message"),

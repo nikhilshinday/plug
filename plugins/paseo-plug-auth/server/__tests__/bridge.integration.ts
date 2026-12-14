@@ -14,12 +14,14 @@ import { PlugBroker } from "../plugBroker";
 import { AgentStore } from "../state";
 import { disposablePaseo } from "./paseoCli";
 
-test("only the addressed host queues a discussion and its restarted bridge confirms acceptance",
+test("only the addressed host queues a discussion and confirms after restart with a broken agent listing",
   { timeout: 30000 }, t => checkHandoff(t, "restart"));
 test("a mismatched CLI result stays indeterminate in Plug with no second send",
   { timeout: 30000 }, t => checkHandoff(t, "mismatch"));
+test("disabling during agent discovery keeps the delivery pending until the bridge resumes",
+  { timeout: 30000 }, t => checkHandoff(t, "disabled"));
 
-async function checkHandoff(t: TestContext, scenario: "restart" | "mismatch") {
+async function checkHandoff(t: TestContext, scenario: "restart" | "mismatch" | "disabled") {
   const root = await mkdtemp(join(tmpdir(), "plug-bridge-test-"));
   const key = join(root, "admin");
   const spaceId = "bridge-test";
@@ -90,7 +92,21 @@ async function checkHandoff(t: TestContext, scenario: "restart" | "mismatch") {
   assert.deepEqual(await laptop.cli.sent(), []);
   const receiptFiles = async () => (await readdir(join(root, "forge"))).filter(f => f.endsWith(".queued"));
   const warn = t.mock.method(console, "warn", () => {});
-  if (scenario === "restart") {
+  if (scenario === "disabled") {
+    const list = forge.cli.runtime.agents.bind(forge.cli.runtime);
+    const disabled = t.mock.method(forge.cli.runtime, "agents", async () => {
+      const agents = await list();
+      config.enabled = false;
+      return agents;
+    });
+    await forge.bridge.tick();
+    disabled.mock.restore();
+    config.enabled = true;
+    assert.equal((await audit()).reason, "bridge_pending");
+    assert.deepEqual(await forge.cli.sent(), []);
+    await forge.bridge.tick();
+    assert.equal((await audit()).status, "queued_in_sink");
+  } else if (scenario === "restart") {
     // Drop only the confirmation. Recover with a new store and session.
     const realFetch = globalThis.fetch;
     const lost = t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
@@ -103,8 +119,12 @@ async function checkHandoff(t: TestContext, scenario: "restart" | "mismatch") {
     lost.mock.restore();
     assert.equal((await audit()).reason, "bridge_indeterminate");
     assert.equal((await receiptFiles()).length, 1);
+    // A failed CLI listing for a second principal must not strand the receipt.
+    assert.ok(await forge.broker.provisionAgentPrincipal({ paseoAgentId: "second-agent", name: "Worker", projectId }));
+    await forge.cli.failListing();
     await forge.restart().tick();
     assert.equal((await audit()).status, "queued_in_sink");
+    await forge.broker.revokeAgentPrincipal("second-agent");
   } else {
     await forge.cli.respond(JSON.stringify({ agentId: "another-agent", status: "queued" }));
     await forge.bridge.tick();

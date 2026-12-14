@@ -67,16 +67,25 @@ export class Bridge {
     const host = await this.runtime.hostId();
     const local = records.filter(r => r.runtimeHostId === host);
     if (!local.length) return;
-    const agents = await this.runtime.agents();
+    // Confirm an existing handoff with its original session even if listing
+    // agents fails. Only new claims need a fresh inventory, shared per tick.
+    let listing: Promise<Map<string, Presence>> | undefined;
+    const presenceFor = async (id: string) => {
+      listing ??= this.runtime.agents().catch(() => {
+        console.warn("Plug bridge could not list local agents. Skipping new claims.");
+        return new Map<string, Presence>();
+      });
+      return (await listing).get(id);
+    };
     let failures = 0;
     const work = async () => {
       while (!this.stopped) {
         const record = local.pop();
         if (!record) return;
-        const presence = agents.get(record.paseoAgentId);
         const key = receiptKey(record);
         const previous = this.unsaved.get(key) ?? receipts.get(key);
-        if (!presence && !previous) continue;
+        const presence = previous ? undefined : await presenceFor(record.paseoAgentId);
+        if (this.stopped || (!presence && !previous)) continue;
         try { await this.poll(record, presence, previous); }
         catch { failures++; } // Never log upstream, filesystem or CLI error details.
       }
@@ -85,9 +94,17 @@ export class Bridge {
     if (failures) console.warn("Plug bridge could not complete " + failures + " agent polls.");
   }
 
+  private async isCurrent(record: AgentRecord) {
+    const current = await this.store.load(record.paseoAgentId);
+    return current !== null && receiptKey(current) === receiptKey(record) &&
+      !!active(current, await this.settings()) && !this.stopped;
+  }
+
   private async poll(record: AgentRecord, presence?: Presence, previous?: QueueReceipt) {
     const { runtimeHostId: host, paseoAgentId: agent, tokenPrefix: prefix } = record;
-    if (!host || !prefix) return;
+    // Discovery or another poll can outlive a binding. A claim is durable
+    // even if we later decline to enqueue, so check before claiming too.
+    if (!host || !prefix || !(await this.isCurrent(record))) return;
     const url = record.plugServerUrl.replace(/\/+$/, "") + "/v1/spaces/" + record.spaceId +
       "/plugins/plug.subscriptions/bridge/poll";
     const request = async (receipt?: QueueReceipt) => {
@@ -115,12 +132,7 @@ export class Bridge {
     if (previous) return confirm(previous);
     if (!presence) return;
     const n = await request();
-    if (!n || n.space_id !== record.spaceId || this.stopped) return;
-    const current = await this.store.load(agent);
-    if (!current || !active(current, await this.settings()) || current.tokenPrefix !== prefix ||
-        current.runtimeHostId !== host || current.agentNodeId !== record.agentNodeId ||
-        current.plugServerUrl !== record.plugServerUrl || current.spaceId !== record.spaceId ||
-        this.stopped) return;
+    if (!n || n.space_id !== record.spaceId || this.stopped || !(await this.isCurrent(record))) return;
     await this.runtime.queue(host, agent, prompt(n));
     const receipt = { session: this.session, deliveryId: n.delivery_id };
     // A local write failure must not prevent immediate confirmation. Retain

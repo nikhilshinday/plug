@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -92,6 +93,50 @@ test("a restarted bridge confirms local acceptance even after the agent goes off
   await assert.rejects(readFile(path), { code: "ENOENT" });
 });
 
+test("a failed agent listing permits only saved receipts from the verified host", async t => {
+  const { bridge, runtime, config, store, record, sent } = await setup(t);
+  const receipt = { session: randomUUID(), deliveryId: notice.delivery_id };
+  await store.saveReceipt(record, receipt);
+  // Other agents need a fresh inventory. Never use an old presence to claim work.
+  for (const id of ["second", "third"]) {
+    await store.save({ ...record, paseoAgentId: id, agentNodeId: "agent-" + id });
+    await store.saveToken(id, "agent.fixture");
+  }
+  const reports: { queued?: string; session: string; presence: string; target: { runtime_agent_id: string } }[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    reports.push(JSON.parse(init.body as string));
+    return Response.json({ delivery: null });
+  });
+  const warnings: string[] = [];
+  t.mock.method(console, "warn", (message: string) => { warnings.push(message); });
+  const listing = t.mock.method(runtime, "agents", async () => { throw new Error("private CLI diagnostic"); });
+  config.enabled = false;
+  await bridge.tick();
+  config.enabled = true;
+  runtime.hostId = async () => "laptop";
+  await bridge.tick();
+  runtime.hostId = async () => { throw new Error("no host identity"); };
+  await assert.rejects(bridge.tick(), /no host identity/);
+  assert.equal(reports.length, 0);
+  assert.equal((await store.scan()).receipts.size, 1);
+
+  runtime.hostId = async () => "forge";
+  await bridge.tick();
+  assert.equal(listing.mock.callCount(), 1);
+  assert.equal(warnings.length, 1);
+  assert.doesNotMatch(warnings[0], /private CLI diagnostic/);
+  assert.deepEqual(reports.map(r => [r.target.runtime_agent_id, r.queued, r.session, r.presence]),
+    [["exact", receipt.deliveryId, receipt.session, "offline"]]);
+  assert.equal((await store.scan()).receipts.size, 0);
+  assert.equal(sent.length, 0);
+  listing.mock.restore();
+  runtime.agents = async () => new Map([["second", "idle"]]);
+  await bridge.tick();
+  assert.deepEqual(reports.map(r => r.target.runtime_agent_id), ["exact", "second"]);
+  assert.equal(reports[1].queued, undefined);
+  assert.equal(reports[1].presence, "idle");
+});
+
 test("a replacement credential cannot report a previous credential's queue receipt", async t => {
   const { bridge, config, runtime, root, record, sent, store } = await setup(t);
   const reports: (string | undefined)[] = [];
@@ -120,7 +165,7 @@ test("an ambiguous local send never creates a positive receipt", async t => {
 });
 
 test("local disk and network errors still allow receipt-only retry in memory", async t => {
-  const { bridge, sent, store } = await setup(t);
+  const { bridge, runtime, sent, store } = await setup(t);
   t.mock.method(console, "warn", () => {});
   t.mock.method(store, "saveReceipt", async () => { throw new Error("out of space"); });
   const attempts: (string | undefined)[] = [];
@@ -130,7 +175,9 @@ test("local disk and network errors still allow receipt-only retry in memory", a
     return Response.json({ delivery: attempts.length === 1 ? notice : null });
   });
   await bridge.tick();
+  const listing = t.mock.method(runtime, "agents");
   await bridge.tick();
+  assert.equal(listing.mock.callCount(), 0);
   assert.deepEqual(attempts, [undefined, notice.delivery_id, notice.delivery_id]);
   assert.equal(sent.length, 1);
 });
@@ -153,6 +200,31 @@ test("do not poll disabled, legacy, foreign, stale, expired, unbound or misconfi
   await bridge.tick();
   assert.equal(fetch.mock.callCount(), 0);
   assert.equal(sent.length, 0);
+});
+
+test("disabling the bridge or retiring a binding during discovery leaves new work unclaimed", async t => {
+  const { bridge, config, runtime, record, store, sent } = await setup(t);
+  const request = t.mock.method(globalThis, "fetch", async () => Response.json({ delivery: notice }));
+  const agents = runtime.agents;
+  runtime.agents = async () => {
+    config.enabled = false;
+    return agents();
+  };
+  await bridge.tick();
+  config.enabled = true;
+  runtime.agents = async () => {
+    await store.save({ ...record, phase: "revoking" });
+    return agents();
+  };
+  await bridge.tick();
+  assert.equal(request.mock.callCount(), 0);
+  assert.equal(sent.length, 0);
+  // Once the binding is active again, the pending delivery can still be claimed.
+  await store.save(record);
+  runtime.agents = agents;
+  await bridge.tick();
+  assert.equal(request.mock.callCount(), 2);
+  assert.equal(sent.length, 1);
 });
 
 test("a close during poll or an incorrect space prevents a local enqueue", async t => {

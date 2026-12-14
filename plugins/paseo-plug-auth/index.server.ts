@@ -6,6 +6,8 @@ import { brokerSettings, nodeId, ulid, type Role } from "./shared/settings";
 import { plugAuth } from "./shared/rpc";
 import { Bridge } from "./server/bridge";
 import { LocalPaseo } from "./server/localPaseo";
+import { LifecycleBridge, spawnInput } from "./server/lifecycle";
+import { hash } from "./server/state";
 import { PlugBroker } from "./server/plugBroker";
 
 type Paseo = PluginHandlerContext["paseo"];
@@ -45,7 +47,15 @@ export default function contribute(server: PluginServerContext) {
   server.addHook("agent.open.before", async ({ request }, { paseo, signal }) => {
     if (request.purpose === "history") return;
     const id = request.agentId;
-    const principal = await broker.provisionAgentPrincipal({
+    const label = request.reason === "create" && request.labels["plug.spawn"];
+    const launch = label ? runtime.takeLaunch(label, id) : undefined;
+    if (launch && (await hostOf(paseo)() !== launch.host || request.provider !== launch.spec.runtime_provider ||
+        request.workspaceId !== launch.spec.workspace_id || hash(JSON.stringify(await readSettings())) !== launch.settingsDigest)) {
+      throw new Error("Plug launch no longer matches the local host.");
+    }
+    const principal = launch ? await broker.provisionAgentPrincipal({ ...spawnInput(launch), paseoAgentId: id }, {
+      pending: launch, resolveHost: hostOf(paseo), signal,
+    }) : await broker.provisionAgentPrincipal({
       paseoAgentId: id, name: request.title || id, provider: request.provider,
       parentPaseoAgentId: request.labels[parentLabel],
     }, {
@@ -70,6 +80,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.addHook("agent.create.after", async ({ agent }, { paseo }) => {
+    if (runtime.isLaunching(agent.id)) return;
     // The saved snapshot supplies the model after the initial launch. A late
     // creation notification may enrich an existing key, never resurrect a revoked one.
     await broker.provisionAgentPrincipal({
@@ -103,6 +114,6 @@ export default function contribute(server: PluginServerContext) {
   server.handle(plugAuth.provisionAgent, ({ paseoAgentId, force }, { paseo }) => manual(paseoAgentId, paseo, undefined, force));
   server.handle(plugAuth.setAgentRole, ({ paseoAgentId, role }, { paseo }) => manual(paseoAgentId, paseo, role));
   server.handle(plugAuth.revokeAgent, ({ paseoAgentId }, { paseo }) => broker.revokeAgentPrincipal(paseoAgentId, hostOf(paseo)));
-  const stop = new Bridge(broker.store, readSettings, runtime).start();
+  const stop = new Bridge(broker.store, readSettings, runtime, new LifecycleBridge(runtime, broker, readSettings)).start();
   return async () => { await stop(); await broker.drain(); };
 }

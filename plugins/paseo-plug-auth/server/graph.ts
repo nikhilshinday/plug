@@ -14,7 +14,7 @@ export interface AgentInput {
 }
 
 export async function reconcileGraph(
-  rpc: PlugRpc, input: AgentInput, config: Settings, node: GraphNode | null, role: Role, host?: string,
+  rpc: PlugRpc, input: AgentInput, config: Settings, node: GraphNode | null, role: Role, host?: string, awaitingBinding = false,
 ) {
   const { paseoAgentId, parentPaseoAgentId, projectId } = input;
   const qualified = address(paseoAgentId, host);
@@ -30,7 +30,7 @@ export async function reconcileGraph(
   }
   const from = node?.id ?? "$agent";
   const fields = {
-    name: input.name, role, paseo_agent_id: qualified, active: true,
+    name: input.name, role, ...(!awaitingBinding && { paseo_agent_id: qualified }), active: true,
     ...(input.provider && { provider: input.provider }), ...(input.model && { model: input.model }),
   };
   const ops: Op[] = [];

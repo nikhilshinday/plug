@@ -2213,11 +2213,13 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "plug-capability-api",
+ "plug-kernel",
  "plug-model",
  "plug-net",
  "plug-plugin-api",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

@@ -19,7 +19,7 @@ export type View =
   | { name: "project"; id: string; tab: ProjectTab; mode?: WorkLayout }
   | { name: "decisions"; id?: string }
   | { name: "work"; mode: WorkLayout }
-  | { name: "activity" | "automations" }
+  | { name: "activity" | "agents" | "automations" }
   | { name: "releases" }
   | { name: "admin"; tool: "ontology"; overview?: boolean; type?: string; direction?: "from" | "to" }
   | { name: "surface"; id: string };
@@ -68,7 +68,7 @@ export function parseHash(hash: string): Route {
     case "work":
       route.view = { name: "work", mode: parts[1] === "list" || parts[1] === "graph" ? parts[1] : "board" };
       break;
-    case "activity": case "automations":
+    case "activity": case "agents": case "automations":
       route.view = { name: parts[0] };
       break;
     case "releases":
@@ -100,7 +100,7 @@ export function formatHash(route: Route): string {
       case "work":
         path = "/work/" + v.mode;
         break;
-      case "activity": case "automations": case "releases":
+      case "activity": case "agents": case "automations": case "releases":
         path = "/" + v.name;
         break;
       case "admin":

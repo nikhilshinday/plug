@@ -1,5 +1,6 @@
 use super::*;
-use plug_model::SpaceId;
+use plug_model::{Incarnation, SpaceId};
+use serde::Serialize;
 use std::{
     sync::Mutex,
     time::{Duration, Instant},
@@ -26,7 +27,7 @@ impl Address {
     }
 }
 
-const LEASE: Duration = Duration::from_secs(30);
+pub(super) const LEASE: Duration = Duration::from_secs(30);
 
 struct Lease {
     principal: NodeId,
@@ -38,7 +39,80 @@ struct Lease {
 /// Ephemeral liveness only. Durable delivery ownership lives in the subscription
 /// checkpoint, so a server restart cannot cause a second handoff.
 #[derive(Default)]
-pub(super) struct Bridges(Mutex<BTreeMap<(SpaceId, BridgeTarget), Lease>>);
+pub(super) struct Bridges {
+    presence: Mutex<BTreeMap<(SpaceId, BridgeTarget), Lease>>,
+    hosts: Mutex<BTreeMap<(SpaceId, Incarnation, RuntimeHostId), HostLease>>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct Owner {
+    pub principal: NodeId,
+    pub credential: String,
+}
+
+#[derive(Clone)]
+pub(super) struct HostLease {
+    pub caps: HostCapabilities,
+    pub owner: Owner,
+    pub session: BridgeSessionId,
+    pub received_at_ms: i64,
+    until: Instant,
+}
+
+impl HostLease {
+    pub fn new(
+        caps: HostCapabilities,
+        owner: Owner,
+        session: BridgeSessionId,
+        now: Instant,
+    ) -> Self {
+        Self {
+            caps,
+            owner,
+            session,
+            received_at_ms: SystemClock.now_ms(),
+            until: now + LEASE,
+        }
+    }
+}
+
+impl Bridges {
+    pub fn advertise(
+        &self,
+        space: &SpaceId,
+        incarnation: Incarnation,
+        lease: HostLease,
+        now: Instant,
+    ) -> Result<(), ApiError> {
+        let mut hosts = self.hosts.lock().map_err(|_| denied())?;
+        hosts.retain(|_, l| l.until > now);
+        let key = (space.clone(), incarnation, lease.caps.host_id.clone());
+        if hosts.get(&key).is_some_and(|prior| {
+            prior.owner != lease.owner
+                || prior.session != lease.session
+                || prior.caps.provider != lease.caps.provider
+        }) {
+            return Err(denied());
+        }
+        hosts.insert(key, lease);
+        Ok(())
+    }
+
+    pub fn live(
+        &self,
+        space: &SpaceId,
+        incarnation: Incarnation,
+        now: Instant,
+    ) -> Result<Vec<HostLease>, ApiError> {
+        let mut hosts = self.hosts.lock().map_err(|_| denied())?;
+        hosts.retain(|_, l| l.until > now);
+        Ok(hosts
+            .iter()
+            .filter(|((s, i, _), _)| s == space && *i == incarnation)
+            .map(|(_, l)| l.clone())
+            .collect())
+    }
+}
 
 impl Bridges {
     pub(super) fn renew(
@@ -50,7 +124,10 @@ impl Bridges {
         presence: Presence,
         now: Instant,
     ) -> Result<(), DeliveryError> {
-        let mut leases = self.0.lock().map_err(|_| DeliveryError::Unavailable)?;
+        let mut leases = self
+            .presence
+            .lock()
+            .map_err(|_| DeliveryError::Unavailable)?;
         leases.retain(|_, l| l.until > now);
         let key = (space.clone(), target.clone());
         if leases
@@ -77,7 +154,7 @@ impl Bridges {
         principal: NodeId,
         target: &BridgeTarget,
     ) -> Presence {
-        self.0
+        self.presence
             .lock()
             .ok()
             .and_then(|leases| {
@@ -93,6 +170,46 @@ impl Bridges {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn capabilities_are_exclusive_and_expire_by_server_time() {
+        let leases = Bridges::default();
+        let space = SpaceId::parse("test").unwrap();
+        let incarnation = Incarnation::new();
+        let now = Instant::now();
+        let advertise = |session: &str, at| {
+            let owner = Owner {
+                principal: NodeId::parse("control").unwrap(),
+                credential: "c".into(),
+            };
+            let caps: HostCapabilities = serde_json::from_value(json!({
+                "host_id":"north","provider":"demo","display_name":"North","workspaces":[],"providers":[],
+                "allowed_roles":[],"supports_spawn":false,"supports_stop":true,"supports_archive":false,
+                "observed_at_ms":i64::MAX
+            })).unwrap();
+            leases.advertise(
+                &space,
+                incarnation,
+                HostLease::new(caps, owner, BridgeSessionId::new(session).unwrap(), at),
+                at,
+            )
+        };
+        advertise("one", now).unwrap();
+        assert!(advertise("two", now).is_err());
+        assert_eq!(leases.live(&space, incarnation, now).unwrap().len(), 1);
+        assert!(
+            leases
+                .live(&space, Incarnation::new(), now)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            leases
+                .live(&space, incarnation, now + LEASE)
+                .unwrap()
+                .is_empty()
+        );
+        advertise("two", now + LEASE).unwrap();
+    }
     #[test]
     fn host_namespaces_and_exclusive_lease_are_space_scoped() {
         let addr = |id: &str| Address::parse(ProviderId::new("demo").unwrap(), id);

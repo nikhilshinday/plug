@@ -71,10 +71,7 @@ export class Bridge {
     // agents fails. Only new claims need a fresh inventory, shared per tick.
     let listing: Promise<Map<string, Presence>> | undefined;
     const presenceFor = async (id: string) => {
-      listing ??= this.runtime.agents().catch(() => {
-        console.warn("Plug bridge could not list local agents. Skipping new claims.");
-        return new Map<string, Presence>();
-      });
+      listing ??= this.inventory(host);
       return (await listing).get(id);
     };
     let failures = 0;
@@ -92,6 +89,18 @@ export class Bridge {
     };
     await Promise.all(Array.from({ length: Math.min(local.length, 4) }, work));
     if (failures) console.warn("Plug bridge could not complete " + failures + " agent polls.");
+  }
+
+  private async inventory(host: string) {
+    try {
+      const agents = await this.runtime.agents();
+      if (this.stopped || !agents.size) return new Map<string, Presence>();
+      // The CLI can reconnect to another daemon with the same agent IDs.
+      // Reject that inventory before any poll can take a lease or claim work.
+      if (await this.runtime.hostId() === host) return agents;
+    } catch { /* Keep private CLI diagnostics out of the log. */ }
+    console.warn("Plug bridge could not verify the local agent list. Skipping new claims.");
+    return new Map<string, Presence>();
   }
 
   private async isCurrent(record: AgentRecord) {

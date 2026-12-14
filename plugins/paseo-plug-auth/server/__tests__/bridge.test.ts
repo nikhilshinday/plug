@@ -137,6 +137,44 @@ test("a failed agent listing permits only saved receipts from the verified host"
   assert.equal(reports[1].presence, "idle");
 });
 
+for (const change of ["changed", "unavailable"] as const) {
+  test(`discard the shared inventory if the host is ${change} after listing`, async t => {
+    const { bridge, runtime, record, store, sent } = await setup(t);
+    const ids = ["exact", "second", "third", "fourth", "fifth"];
+    for (const id of ids.slice(1)) {
+      await store.save({ ...record, paseoAgentId: id, agentNodeId: "agent-" + id });
+      await store.saveToken(id, "agent.fixture");
+    }
+    const listing = t.mock.method(runtime, "agents", async () =>
+      new Map(ids.map(id => [id, "idle" as const])));
+    let changed = true;
+    const status = t.mock.method(runtime, "hostId", async () => {
+      if (!changed || !listing.mock.callCount()) return "forge";
+      if (change === "unavailable") throw new Error("private status diagnostic");
+      return "laptop";
+    });
+    const warnings: string[] = [];
+    t.mock.method(console, "warn", (message: string) => { warnings.push(message); });
+    const polls: string[] = [];
+    t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+      polls.push(JSON.parse(init.body as string).target.runtime_agent_id);
+      return Response.json({ delivery: null });
+    });
+    await bridge.tick();
+    assert.deepEqual(polls, []);
+    assert.equal(listing.mock.callCount(), 1);
+    assert.equal(status.mock.callCount(), 2);
+    assert.equal(warnings.length, 1);
+    assert.doesNotMatch(warnings[0], /private status diagnostic/);
+    changed = false;
+    await bridge.tick();
+    assert.deepEqual(polls.sort(), [...ids].sort());
+    assert.equal(listing.mock.callCount(), 2);
+    assert.equal(status.mock.callCount(), 4);
+    assert.equal(sent.length, 0);
+  });
+}
+
 test("a replacement credential cannot report a previous credential's queue receipt", async t => {
   const { bridge, config, runtime, root, record, sent, store } = await setup(t);
   const reports: (string | undefined)[] = [];

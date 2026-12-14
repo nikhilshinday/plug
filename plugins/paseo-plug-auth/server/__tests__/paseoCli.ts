@@ -36,13 +36,17 @@ esac
     const home = await mkdtemp(join(bin, "home-"));
     const put = (file: string, data: string) => writeFile(join(home, file), data);
     const get = (file: string) => readFile(join(home, file), "utf8");
-    await put("status", JSON.stringify({ serverId, localDaemon: "running", connectedDaemon: "reachable", home }));
+    const setHost = (id: string) => put("status", JSON.stringify({
+      serverId: id, localDaemon: "running", connectedDaemon: "reachable", home,
+    }));
+    await setHost(serverId);
     await put("agents", JSON.stringify([{ id: agentId, status: "running" }, { id: "closed", status: "closed" },
       { id: "archive", status: "idle", archivedAt: "now" }]));
     await put("sent", "");
     await put("response", JSON.stringify({ agentId, status: "queued", activeTurnBehavior: "queue" }));
     return {
       runtime: new LocalPaseo(home),
+      setHost,
       failListing: () => rm(join(home, "agents")),
       respond: (data: string) => put("response", data),
       sent: async () => (await get("sent")).split("\n").filter(Boolean),

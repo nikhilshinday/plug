@@ -20,11 +20,13 @@ test("a mismatched CLI result stays indeterminate in Plug with no second send",
   { timeout: 30000 }, t => checkHandoff(t, "mismatch"));
 test("disabling during agent discovery keeps the delivery pending until the bridge resumes",
   { timeout: 30000 }, t => checkHandoff(t, "disabled"));
+test("a daemon switch during discovery leaves the notification available to the original host",
+  { timeout: 30000 }, t => checkHandoff(t, "hostSwitch"));
 
 test("disabling after claim prevents the local send and never confirms or retries it",
   { timeout: 30000 }, t => checkHandoff(t, "disabledAfterClaim"));
 
-async function checkHandoff(t: TestContext, scenario: "restart" | "mismatch" | "disabled" | "disabledAfterClaim") {
+async function checkHandoff(t: TestContext, scenario: "restart" | "mismatch" | "disabled" | "hostSwitch" | "disabledAfterClaim") {
   const root = await mkdtemp(join(tmpdir(), "plug-bridge-test-"));
   const key = join(root, "admin");
   const spaceId = "bridge-test";
@@ -111,6 +113,22 @@ async function checkHandoff(t: TestContext, scenario: "restart" | "mismatch" | "
     config.enabled = true;
     await forge.restart().tick();
     assert.equal((await audit()).reason, "bridge_indeterminate");
+  } else if (scenario === "hostSwitch") {
+    // Both hosts list the same agent ID. Change the CLI's daemon while
+    // reading the inventory, before the first claim could reach Plug.
+    const list = forge.cli.runtime.agents.bind(forge.cli.runtime);
+    const switched = t.mock.method(forge.cli.runtime, "agents", async () => {
+      await forge.cli.setHost("laptop");
+      return list();
+    });
+    await forge.bridge.tick();
+    switched.mock.restore();
+    assert.deepEqual(await forge.cli.sent(), []);
+    assert.equal((await audit()).reason, "bridge_pending");
+    await forge.cli.setHost("forge");
+    // A new session can claim immediately only if no lease was acquired.
+    await forge.restart().tick();
+    assert.equal((await audit()).status, "queued_in_sink");
   } else if (scenario === "disabled") {
     const list = forge.cli.runtime.agents.bind(forge.cli.runtime);
     const disabled = t.mock.method(forge.cli.runtime, "agents", async () => {

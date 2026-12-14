@@ -141,7 +141,7 @@ export function DiscussionTimeline({
       busy ||
       posted ||
       !queue.ready ||
-      (canComment && discussion.status !== "ready")
+      (canComment && (discussion.status !== "ready" || delivery.blocked))
     )
       return;
     const message = messageBody(draft) || queue.names;
@@ -152,6 +152,7 @@ export function DiscussionTimeline({
     try {
       let destination = node.id;
       if (canComment) {
+        if (delivery.confirmRecipient && !(await delivery.confirmRecipient())) return;
         const signature = JSON.stringify([node.id, threadId, replyTo, message, delivery.to]);
         if (pending.current?.signature !== signature) {
           pending.current = { signature, key: randomId(), thread: thread?.id };
@@ -323,7 +324,7 @@ export function DiscussionTimeline({
                   (Boolean(replyTo) && !thread) ||
                   !queue.ready ||
                   (!body.trim() && !queue.files.length) ||
-                  (canComment && discussion.status !== "ready")
+                  (canComment && (discussion.status !== "ready" || delivery.blocked))
                 }
               >
                 {managerChat ? <ArrowUp /> : !canComment ? "Attach" : replyTo ? "Reply" : "Comment"}

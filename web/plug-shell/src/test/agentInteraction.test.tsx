@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import type { Fields } from "../api/types";
 import { postComment } from "../hooks/useDiscussion";
@@ -235,4 +235,108 @@ it("shows the host for each remote route and excludes unqualified agents with no
   expect(screen.queryByRole("menuitemradio", { name: /Nikhil/ })).toBeNull();
   fireEvent.click(laptop);
   expect(await screen.findByText(/Cody is offline on laptop/)).toBeTruthy();
+});
+
+async function routedDraft() {
+  const w = await demoWork({ plugins: ["plug.agents", "plug.subscriptions"] });
+  const cmd = vi.spyOn(w.client, "command").mockResolvedValue({ revision: 2, results: [] });
+  const route = { principal_id: "cody", provider: provider.id, host_id: "laptop", runtime_agent_id: "worker" };
+  const state = {
+    agents: [route],
+    presence: [{ ...route, presence: "idle" }],
+  };
+  queries(w, (name, args) => {
+    if (name === "providers") return { providers: [provider, { id: "other", display_name: "Other" }] };
+    if (name === "directory") return { agents: state.agents };
+    if (name === "presence") return { presence: (args.principal_ids as string[])[0] === "cody" ? state.presence : [] };
+    return { deliveries: [] };
+  });
+  const view = renderWork(w, <ProjectOverview node={w.graph.byId.get("surfaces")!} tab="overview" openProject={vi.fn()} />);
+  const refresh = (plugins = w.plugins) => act(async () => {
+    view.rerenderWork({ ...w, plugins, graph: { ...w.graph, nodes: [...w.graph.nodes] } });
+  });
+  const pick = async (name: RegExp) => {
+    fireEvent.keyDown(await screen.findByRole("button", { name: /^Message target/ }), { key: "ArrowDown" });
+    fireEvent.click(await screen.findByRole("menuitemradio", { name }));
+  };
+  await pick(/Cody · laptop/);
+  await screen.findByText(/Wakes Cody via Test provider on laptop/);
+  const draft = screen.getByRole("textbox", { name: "Project message" }) as HTMLTextAreaElement;
+  fireEvent.change(draft, { target: { value: "Check the release" } });
+  const send = screen.getByRole("button", { name: "Send" }) as HTMLButtonElement;
+  await waitFor(() => expect(send.disabled).toBe(false));
+  const checkBlocked = () => {
+    fireEvent.click(send);
+    fireEvent.keyDown(draft, { key: "Enter", ctrlKey: true });
+    fireEvent.keyDown(draft, { key: "Enter", metaKey: true });
+    expect(cmd).not.toHaveBeenCalled();
+    expect(send.disabled).toBe(true);
+    expect(screen.getByText(/Confirm the recipient/)).toBeTruthy();
+    expect(draft.value).toBe("Check the release");
+    expect(screen.queryByText(/Wakes Cody|Saved in Plug only/)).toBeNull();
+  };
+  return { cmd, route, state, refresh, pick, send, checkBlocked };
+}
+
+it.each([
+  ["host", { host_id: "forge" }],
+  ["provider", { provider: "other" }],
+  ["runtime agent", { runtime_agent_id: "replacement" }],
+] as const)("requires a fresh choice when the same principal changes %s", async (_, change) => {
+  const { cmd, route, state, refresh, pick, send, checkBlocked } = await routedDraft();
+  const next = { ...route, ...change };
+  state.agents = [next];
+  state.presence = [{ ...next, presence: "offline" }];
+  await refresh();
+  checkBlocked();
+  await pick(new RegExp("Cody · " + next.host_id));
+  await screen.findByText("Cody is offline on " + next.host_id + ". Plug will keep your message here.");
+  fireEvent.click(send);
+  await waitFor(() => expect(cmd).toHaveBeenCalledTimes(1));
+  expect(cmd.mock.calls[0][2]).toMatchObject({ to: ["cody"], initial_body: "Check the release" });
+});
+
+it.each(["directory", "discovery"])("requires explicit Plug-only consent after losing %s", async loss => {
+  const { cmd, state, refresh, pick, send, checkBlocked } = await routedDraft();
+  state.agents = [];
+  await refresh(loss === "discovery" ? [] : undefined);
+  checkBlocked();
+  if (loss === "discovery") {
+    expect(screen.queryByRole("button", { name: /^Message target/ })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Use Plug discussion only" }));
+  } else {
+    await pick(/Plug discussion only/);
+  }
+  fireEvent.click(send);
+  await waitFor(() => expect(cmd).toHaveBeenCalledTimes(1));
+  expect(cmd.mock.calls[0][2]).toMatchObject({ to: [], initial_body: "Check the release" });
+});
+
+it.each([{ host_id: "forge" }, { principal_id: "astra" }, { provider: "other" }])(
+  "blocks a contradictory presence response %o until it matches again", async change => {
+    const { cmd, state, route, refresh, send, checkBlocked } = await routedDraft();
+    state.presence = [{ ...route, ...change, presence: "idle" }];
+    await refresh();
+    checkBlocked();
+    state.presence = [{ ...route, presence: "working" }];
+    await refresh();
+    await screen.findByText(/Currently working/);
+    fireEvent.click(send);
+    await waitFor(() => expect(cmd).toHaveBeenCalledTimes(1));
+    expect(cmd.mock.calls[0][2]).toMatchObject({ to: ["cody"] });
+  },
+);
+
+it("checks the remote binding at submit even before the next directory refresh", async () => {
+  const { cmd, route, state, send, checkBlocked, pick } = await routedDraft();
+  const next = { ...route, host_id: "forge" };
+  state.agents = [next];
+  state.presence = [{ ...next, presence: "idle" }];
+  await act(async () => { fireEvent.click(send); });
+  checkBlocked();
+  await pick(/Cody · forge/);
+  await screen.findByText(/Wakes Cody via Test provider on forge/);
+  fireEvent.click(send);
+  await waitFor(() => expect(cmd).toHaveBeenCalledTimes(1));
+  expect(cmd.mock.calls[0][2]).toMatchObject({ to: ["cody"] });
 });

@@ -238,18 +238,32 @@ it("shows the host for each remote route and excludes unqualified agents with no
 });
 
 async function routedDraft() {
-  const w = await demoWork({ plugins: ["plug.agents", "plug.subscriptions"] });
+  const refreshGraph = vi.fn();
+  const w = await demoWork({ plugins: ["plug.agents", "plug.subscriptions"], refresh: refreshGraph });
   const cmd = vi.spyOn(w.client, "command").mockResolvedValue({ revision: 2, results: [] });
   const route = { principal_id: "cody", provider: provider.id, host_id: "laptop", runtime_agent_id: "worker" };
   const state = {
-    agents: [route],
-    presence: [{ ...route, presence: "idle" }],
+    providers: [provider, { id: "other", display_name: "Other" }] as { id: string; display_name: string; bridge_only?: boolean }[],
+    agents: [route] as { principal_id: string; provider: string; host_id?: string; runtime_agent_id?: string }[],
+    presence: [{ ...route, presence: "idle" }] as { principal_id: string; provider: string; host_id?: string; presence: string }[],
+    active: true,
   };
-  queries(w, (name, args) => {
-    if (name === "providers") return { providers: [provider, { id: "other", display_name: "Other" }] };
-    if (name === "directory") return { agents: state.agents };
-    if (name === "presence") return { presence: (args.principal_ids as string[])[0] === "cody" ? state.presence : [] };
-    return { deliveries: [] };
+  const baseRpc = w.client.rpc.bind(w.client);
+  vi.spyOn(w.client, "rpc").mockImplementation((method, params, ...rest) => {
+    if (method === "node.get" && (params as Fields)?.node_id === "cody") {
+      const node = w.graph.byId.get("cody")!;
+      return Promise.resolve({ ...node, fields: { ...node.fields, active: state.active } }) as ReturnType<typeof baseRpc>;
+    }
+    if (method !== "plugin.query") return baseRpc(method, params, ...rest);
+    const { name, params: args } = params as { name: string; params: Fields };
+    if (name === "providers") return Promise.resolve({ providers: state.providers }) as ReturnType<typeof baseRpc>;
+    if (name === "directory") return Promise.resolve({ agents: state.agents }) as ReturnType<typeof baseRpc>;
+    if (name === "presence") {
+      return Promise.resolve({
+        presence: (args.principal_ids as string[])[0] === "cody" ? state.presence : [],
+      }) as ReturnType<typeof baseRpc>;
+    }
+    return Promise.resolve({ deliveries: [] }) as ReturnType<typeof baseRpc>;
   });
   const view = renderWork(w, <ProjectOverview node={w.graph.byId.get("surfaces")!} tab="overview" openProject={vi.fn()} />);
   const refresh = (plugins = w.plugins) => act(async () => {
@@ -275,7 +289,7 @@ async function routedDraft() {
     expect(draft.value).toBe("Check the release");
     expect(screen.queryByText(/Wakes Cody|Saved in Plug only/)).toBeNull();
   };
-  return { cmd, route, state, refresh, pick, send, checkBlocked };
+  return { cmd, route, state, refresh, refreshGraph, pick, send, checkBlocked };
 }
 
 it.each([
@@ -339,4 +353,74 @@ it("checks the remote binding at submit even before the next directory refresh",
   fireEvent.click(send);
   await waitFor(() => expect(cmd).toHaveBeenCalledTimes(1));
   expect(cmd.mock.calls[0][2]).toMatchObject({ to: ["cody"] });
+});
+
+it("blocks submit when the selected principal was deactivated before the graph refreshed", async () => {
+  const { state, send, checkBlocked, refreshGraph } = await routedDraft();
+  state.active = false;
+  await act(async () => { fireEvent.click(send); });
+  checkBlocked();
+  expect(refreshGraph).toHaveBeenCalled();
+});
+
+it("blocks submit when the selected provider disappears before the next discovery poll", async () => {
+  const { state, send, checkBlocked } = await routedDraft();
+  state.providers = [{ id: "other", display_name: "Other" }];
+  await act(async () => { fireEvent.click(send); });
+  checkBlocked();
+});
+
+it("blocks submit when a local route's provider becomes bridge-only before submit", async () => {
+  const w = await demoWork({ plugins: ["plug.agents", "plug.subscriptions"] });
+  const cmd = vi.spyOn(w.client, "command").mockResolvedValue({ revision: 2, results: [] });
+  const localRoute = { principal_id: "cody", provider: provider.id, runtime_agent_id: "worker" };
+  let providers: { id: string; display_name: string; bridge_only?: boolean }[] = [provider];
+  queries(w, (name, args) => {
+    if (name === "providers") return { providers };
+    if (name === "directory") return { agents: [localRoute] };
+    if (name === "presence") {
+      return { presence: (args.principal_ids as string[])[0] === "cody" ? [{ ...localRoute, presence: "idle" }] : [] };
+    }
+    return { deliveries: [] };
+  });
+  renderWork(w, <ProjectOverview node={w.graph.byId.get("surfaces")!} tab="overview" openProject={vi.fn()} />);
+  fireEvent.keyDown(await screen.findByRole("button", { name: /^Message target/ }), { key: "ArrowDown" });
+  fireEvent.click(await screen.findByRole("menuitemradio", { name: /To: Cody/ }));
+  const draft = screen.getByRole("textbox", { name: "Project message" }) as HTMLTextAreaElement;
+  fireEvent.change(draft, { target: { value: "Local draft" } });
+  const send = screen.getByRole("button", { name: "Send" }) as HTMLButtonElement;
+  await waitFor(() => expect(send.disabled).toBe(false));
+  providers = [{ ...provider, bridge_only: true }];
+  await act(async () => { fireEvent.click(send); });
+  expect(cmd).not.toHaveBeenCalled();
+  expect(send.disabled).toBe(true);
+  expect(screen.getByText(/Confirm the recipient/)).toBeTruthy();
+  expect(draft.value).toBe("Local draft");
+});
+
+it("blocks submit when live presence contradicts the selected host before the next poll", async () => {
+  const { route, state, send, checkBlocked } = await routedDraft();
+  state.presence = [{ ...route, host_id: "forge", presence: "idle" }];
+  await act(async () => { fireEvent.click(send); });
+  checkBlocked();
+});
+
+it("keeps each route's own host label when directory includes multiple or excluded rows for the same principal", async () => {
+  const w = await demoWork({ plugins: ["plug.agents", "plug.subscriptions"] });
+  const agents = [
+    { principal_id: "cody", provider: provider.id, host_id: "laptop", runtime_agent_id: "w1", presence: "idle" },
+    { principal_id: "cody", provider: provider.id, host_id: "forge", runtime_agent_id: "w2", presence: "working" },
+    { principal_id: "cody", provider: provider.id, runtime_agent_id: "legacy", presence: "idle" },
+  ];
+  queries(w, (name, args) => {
+    if (name === "providers") return { providers: [{ ...provider, bridge_only: true }] };
+    if (name === "directory") return { agents };
+    if (name === "presence") return { presence: agents.filter(a => a.principal_id === (args.principal_ids as string[])[0]) };
+    return { deliveries: [] };
+  });
+  renderWork(w, <ProjectOverview node={w.graph.byId.get("surfaces")!} tab="overview" openProject={vi.fn()} />);
+  fireEvent.keyDown(await screen.findByRole("button", { name: /^Message target/ }), { key: "ArrowDown" });
+  expect(await screen.findByRole("menuitemradio", { name: /To: Cody · laptop/ })).toBeTruthy();
+  expect(await screen.findByRole("menuitemradio", { name: /To: Cody · forge/ })).toBeTruthy();
+  expect(screen.queryByRole("menuitemradio", { name: /^To: Cody$/ })).toBeNull();
 });

@@ -154,11 +154,11 @@ function routeKey(row: DirectoryAgent) {
 }
 
 export function useDiscussionChannel(target: GraphNode, managerChat: boolean, mentions: string[] = []) {
-  const { client, graph, plugins } = useWork();
+  const { client, graph, plugins, refresh: refreshGraph } = useWork();
   const enabled = plugins.includes("plug.subscriptions") && plugins.includes("plug.agents");
-  const discovery = usePluginQuery<{ providers: AgentProvider[] }>("plug.agents", "providers", {}, enabled);
-  const providers = discovery?.data?.providers ?? [];
   const [refresh, setRefresh] = useState(0);
+  const discovery = usePluginQuery<{ providers: AgentProvider[] }>("plug.agents", "providers", {}, enabled, refresh);
+  const providers = discovery?.data?.providers ?? [];
   const directory = usePluginQuery<{ agents: DirectoryAgent[] }>(
     "plug.agents",
     "directory",
@@ -174,17 +174,15 @@ export function useDiscussionChannel(target: GraphNode, managerChat: boolean, me
     setSelection({ target: target.id, value: next });
   }
   const directoryRows = directory?.data?.agents ?? [];
-  const hosts = new Map(directoryRows.map(row => [row.principal_id, row.host_id]));
-  const displayName = (node: GraphNode) => {
-    const host = hosts.get(node.id);
-    return host ? nameOf(node) + " · " + host : nameOf(node);
-  };
   const agents = directoryRows.flatMap((row) => {
     const node = row.principal_id && graph.byId.get(row.principal_id);
     return node && node.fields.active !== false && providerFor(providers, row)
       ? [{ id: routeKey(row), node, row }]
       : [];
   });
+  const hosts = new Map(agents.map(({ node, row }) => [node.id, row.host_id]));
+  const labelOf = (node: GraphNode, host?: string) => (host ? nameOf(node) + " · " + host : nameOf(node));
+  const displayName = (node: GraphNode) => labelOf(node, hosts.get(node.id));
   const defaultRecipient = mentions.length ? graph.byId.get(mentions[0]) : manager;
   const explicit = value !== "" && value !== "plug-only";
   const choice = agents.find(agent => agent.id === value);
@@ -207,19 +205,36 @@ export function useDiscussionChannel(target: GraphNode, managerChat: boolean, me
   const addressed = [...new Set([...(choice ? [choice.node.id] : []), ...mentions])];
   const to = value === "plug-only" ? [] : addressed.length ? addressed : undefined;
 
-  // The binding can move between refreshes. Discard a late check if the user
-  // changed recipients or navigated away while it was pending.
+  // The binding can move, deactivate, or lose its provider between refreshes.
+  // Discard a late check if the user changed recipients or navigated away.
   const pending = useRef<symbol>(undefined);
   useEffect(() => () => { pending.current = undefined; }, [client, target.id, value, blocked]);
   async function confirmRecipient() {
+    if (!choice) return false;
     const request = Symbol();
     pending.current = request;
-    const current = await pluginQuery<{ agents: DirectoryAgent[] }>(client, "plug.agents", "directory")
-      .catch(() => undefined);
+    const [current, liveProviders, livePresence, liveNode] = await Promise.all([
+      pluginQuery<{ agents: DirectoryAgent[] }>(client, "plug.agents", "directory"),
+      pluginQuery<{ providers: AgentProvider[] }>(client, "plug.agents", "providers"),
+      pluginQuery<{ presence: Presence[] }>(client, "plug.agents", "presence", { principal_ids: [choice.node.id] }),
+      client.rpc("node.get", { node_id: choice.node.id }),
+    ]).catch(() => []);
     if (pending.current !== request) return false;
-    if (current?.agents?.some(row => routeKey(row) === value)) return true;
+    const matched = current?.agents?.find(row => routeKey(row) === value);
+    const activeNode =
+      liveNode?.id === choice.node.id &&
+      (liveNode.space_id === undefined || liveNode.space_id === client.space) &&
+      liveNode.fields.active !== false;
+    const validProvider = !!matched && !!liveProviders?.providers && !!providerFor(liveProviders.providers, matched);
+    const matchingPresence = !!livePresence?.presence?.some(row =>
+      row.principal_id === choice.node.id &&
+      row.provider === choice.row.provider &&
+      row.host_id === choice.row.host_id,
+    );
+    if (matched && activeNode && validProvider && matchingPresence) return true;
     choose("unavailable");
     setRefresh(n => n + 1);
+    refreshGraph?.();
     return false;
   }
   const addressedNames = to?.map(id => {
@@ -236,9 +251,9 @@ export function useDiscussionChannel(target: GraphNode, managerChat: boolean, me
           <PrincipalPicker accessory={provider && selected ? <AgentPresenceDot presence={presence?.presence} /> : undefined} label="Message target" className="shrink text-xs" value={value}
             onChange={choose} options={[
               { id: "", name: defaultRecipient ? nameOf(defaultRecipient) : "Default route", node: defaultRecipient, avatar: !!defaultRecipient,
-                label: "To: " + (defaultRecipient ? displayName(defaultRecipient) : "Default route") + (!value && presence ? " (" + presenceLabel(presence.presence) + ")" : "") },
+                label: "To: " + (defaultRecipient ? labelOf(defaultRecipient, presence?.host_id ?? hosts.get(defaultRecipient.id)) : "Default route") + (!value && presence ? " (" + presenceLabel(presence.presence) + ")" : "") },
               { id: "plug-only", name: "Plug discussion only", avatar: false },
-              ...agents.map(({ id, node }) => ({ id, name: nameOf(node), node, label: "To: " + displayName(node) + (value === id && presence ? " (" + presenceLabel(presence.presence) + ")" : "") })),
+              ...agents.map(({ id, node, row }) => ({ id, name: nameOf(node), node, label: "To: " + labelOf(node, row.host_id) + (value === id && presence ? " (" + presenceLabel(presence.presence) + ")" : "") })),
             ]} />
         </div>
       )}

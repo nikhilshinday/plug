@@ -133,7 +133,7 @@ export class Bridge {
     if (!presence) return;
     const n = await request();
     if (!n || n.space_id !== record.spaceId || this.stopped || !(await this.isCurrent(record))) return;
-    await this.runtime.queue(host, agent, prompt(n));
+    await this.runtime.queue(host, agent, prompt(n), () => this.isCurrent(record));
     const receipt = { session: this.session, deliveryId: n.delivery_id };
     // A local write failure must not prevent immediate confirmation. Retain
     // the receipt in memory if the filesystem and network both fail.

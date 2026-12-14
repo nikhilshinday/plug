@@ -21,7 +21,10 @@ test("a mismatched CLI result stays indeterminate in Plug with no second send",
 test("disabling during agent discovery keeps the delivery pending until the bridge resumes",
   { timeout: 30000 }, t => checkHandoff(t, "disabled"));
 
-async function checkHandoff(t: TestContext, scenario: "restart" | "mismatch" | "disabled") {
+test("disabling after claim prevents the local send and never confirms or retries it",
+  { timeout: 30000 }, t => checkHandoff(t, "disabledAfterClaim"));
+
+async function checkHandoff(t: TestContext, scenario: "restart" | "mismatch" | "disabled" | "disabledAfterClaim") {
   const root = await mkdtemp(join(tmpdir(), "plug-bridge-test-"));
   const key = join(root, "admin");
   const spaceId = "bridge-test";
@@ -92,7 +95,23 @@ async function checkHandoff(t: TestContext, scenario: "restart" | "mismatch" | "
   assert.deepEqual(await laptop.cli.sent(), []);
   const receiptFiles = async () => (await readdir(join(root, "forge"))).filter(f => f.endsWith(".queued"));
   const warn = t.mock.method(console, "warn", () => {});
-  if (scenario === "disabled") {
+  if (scenario === "disabledAfterClaim") {
+    const list = forge.cli.runtime.agents.bind(forge.cli.runtime);
+    let calls = 0;
+    const disabled = t.mock.method(forge.cli.runtime, "agents", async () => {
+      const agents = await list();
+      if (++calls === 2) config.enabled = false;
+      return agents;
+    });
+    await forge.bridge.tick();
+    disabled.mock.restore();
+    assert.equal(calls, 2);
+    assert.deepEqual(await forge.cli.sent(), []);
+    assert.equal((await audit()).reason, "bridge_indeterminate");
+    config.enabled = true;
+    await forge.restart().tick();
+    assert.equal((await audit()).reason, "bridge_indeterminate");
+  } else if (scenario === "disabled") {
     const list = forge.cli.runtime.agents.bind(forge.cli.runtime);
     const disabled = t.mock.method(forge.cli.runtime, "agents", async () => {
       const agents = await list();
@@ -134,10 +153,14 @@ async function checkHandoff(t: TestContext, scenario: "restart" | "mismatch" | "
   }
   warn.mock.restore();
   assert.equal((await receiptFiles()).length, 0);
-  assert.deepEqual(await forge.cli.sent(), ["same-agent"]);
   assert.deepEqual(await laptop.cli.sent(), []);
-  const message = await forge.cli.message();
-  assert.ok(message.includes(thread) && !message.includes("private body"));
+  if (scenario === "disabledAfterClaim") {
+    assert.deepEqual(await forge.cli.sent(), []);
+  } else {
+    assert.deepEqual(await forge.cli.sent(), ["same-agent"]);
+    const message = await forge.cli.message();
+    assert.ok(message.includes(thread) && !message.includes("private body"));
+  }
   await forge.broker.revokeAgentPrincipal("same-agent");
   await laptop.broker.revokeAgentPrincipal("same-agent");
 }

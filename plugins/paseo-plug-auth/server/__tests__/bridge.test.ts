@@ -36,7 +36,7 @@ async function setup(t: TestContext) {
   const runtime: Runtime = {
     hostId: async () => "forge",
     agents: async () => new Map([["exact", "working"]]),
-    queue: async (...args) => { sent.push(args); },
+    queue: async (host, agent, message) => { sent.push([host, agent, message]); },
   };
   const bridge = new Bridge(store, async () => config, runtime);
   return { bridge, config, runtime, record, sent, store, root };
@@ -241,18 +241,57 @@ test("a close during poll or an incorrect space prevents a local enqueue", async
   assert.equal(sent.length, 0);
 });
 
+for (const change of ["disabled", "revoking", "rotated", "host changed", "stopped"] as const) {
+  test(`final CLI listing blocks a stale route (${change})`, async t => {
+    const host = await disposablePaseo(t);
+    const cli = await host("forge", "exact");
+    const { config, store, record, root } = await setup(t);
+    const bridge = new Bridge(store, async () => config, cli.runtime);
+    const stop = bridge.start();
+    t.after(stop);
+    t.mock.method(console, "warn", () => {});
+    const reports: (string | undefined)[] = [];
+    t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+      const { queued } = JSON.parse(init.body as string);
+      reports.push(queued);
+      return Response.json({ delivery: queued ? null : notice });
+    });
+    const list = cli.runtime.agents.bind(cli.runtime);
+    let listings = 0;
+    t.mock.method(cli.runtime, "agents", async () => {
+      const inventory = await list();
+      if (++listings === 2) {
+        switch (change) {
+          case "disabled": config.enabled = false; break;
+          case "revoking": await store.save({ ...record, phase: "revoking" }); break;
+          case "rotated": await store.save({ ...record, mintedAtMs: record.mintedAtMs + 1 }); break;
+          case "host changed": t.mock.method(cli.runtime, "hostId", async () => "laptop"); break;
+          case "stopped": await stop(); break;
+        }
+      }
+      return inventory;
+    });
+    await bridge.tick();
+    assert.equal(listings, 2);
+    assert.deepEqual(await cli.sent(), []);
+    assert.deepEqual(reports, [undefined]);
+    assert.ok(!(await readdir(root)).some(f => f.endsWith(".queued")));
+  });
+}
+
 test("the local CLI uses only the exact home and ID, queue mode and a private temporary prompt", async t => {
   const host = await disposablePaseo(t);
   const cli = await host("forge", "exact");
   const local = cli.runtime;
-  for (const id of ["ex", "closed", "archive", "--option"]) await assert.rejects(local.queue("forge", id, "skip"));
-  await assert.rejects(local.queue("laptop", "exact", "skip"));
+  const current = async () => true;
+  for (const id of ["ex", "closed", "archive", "--option"]) await assert.rejects(local.queue("forge", id, "skip", current));
+  await assert.rejects(local.queue("laptop", "exact", "skip", current));
   assert.deepEqual(await cli.sent(), []);
-  await local.queue("forge", "exact", "a reference");
+  await local.queue("forge", "exact", "a reference", current);
   assert.equal(await cli.message(), "a reference");
   await assert.rejects(readFile(await cli.promptFile()), { code: "ENOENT" });
   await cli.respond(JSON.stringify({ agentId: "exact", status: "sent", message: "sent without waiting" }));
-  await local.queue("forge", "exact", "immediate");
+  await local.queue("forge", "exact", "immediate", current);
   assert.deepEqual(await cli.sent(), ["exact", "exact"]);
 });
 

@@ -18,7 +18,7 @@ export type Presence = "idle" | "working" | "starting";
 export interface Runtime {
   hostId(): Promise<string>;
   agents(): Promise<Map<string, Presence>>;
-  queue(host: string, agentId: string, message: string): Promise<void>;
+  queue(host: string, agentId: string, message: string, stillCurrent: () => Promise<boolean>): Promise<void>;
 }
 
 // Hook clients have a limited lifetime. Background work always targets the
@@ -55,15 +55,20 @@ export class LocalPaseo implements Runtime {
     return active;
   }
 
-  async queue(host: string, agentId: string, message: string) {
+  async queue(host: string, agentId: string, message: string, stillCurrent: () => Promise<boolean>) {
     runtimeId.parse(agentId);
-    if (await this.hostId() !== host || !(await this.agents()).has(agentId)) {
+    if (!(await this.agents()).has(agentId)) {
       throw new Error("Agent is no longer on the expected host.");
     }
     const dir = await mkdtemp(join(tmpdir(), "plug-wake-"));
     try {
       const path = join(dir, "reference");
       await writeFile(path, message, { mode: 0o600, flag: "wx" });
+      // Discovery and file creation can outlive a host change, retirement or
+      // plugin shutdown. A skipped send must never produce a queue receipt.
+      if (await this.hostId() !== host || !(await stillCurrent())) {
+        throw new Error("Plug delivery route changed before enqueue.");
+      }
       const output = await this.cli(["send", "--no-wait", "--behavior", "queue", "--json", agentId, "--prompt-file", path]);
       // A zero exit alone cannot confirm the handoff. Never expose CLI diagnostics
       // or resend a message that might already be in the queue.

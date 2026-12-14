@@ -45,17 +45,24 @@ async fn ontology(r: &dyn StorageReader) -> Result<Arc<OntologyDocument>, ApiErr
 }
 use bridge::BridgeDelivery;
 use plug_capability_api::notify::{
-    DeliveryOutcome, DeliveryRequest, Notification, NotificationSink, ReplyTarget,
+    BridgeSource, DeliveryOutcome, DeliveryRequest, Notification, NotificationSink, ReplyTarget,
 };
 #[derive(Clone, Default)]
 pub struct SubscriptionsPlugin {
     wake: Arc<Notify>,
+    bridge_sources: Vec<Arc<dyn BridgeSource>>,
     sinks: BTreeMap<String, Arc<dyn NotificationSink>>,
 }
 impl SubscriptionsPlugin {
+    pub fn with_bridge_source(mut self, source: Arc<dyn BridgeSource>) -> Self {
+        self.bridge_sources.push(source);
+        self
+    }
+
     pub fn new(sinks: Vec<Arc<dyn NotificationSink>>) -> Self {
         Self {
             wake: Default::default(),
+            bridge_sources: Vec::new(),
             sinks: sinks
                 .iter()
                 .flat_map(|s| s.ids().iter().map(|id| ((*id).into(), s.clone())))

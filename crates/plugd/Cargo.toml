@@ -8,6 +8,7 @@ license.workspace = true
 plug-capability-api.workspace = true
 plug-plugin-skills = { path = "../plug-plugin-skills" }
 plug-plugin-agents = { path = "../plug-plugin-agents" }
+plug-plugin-work-dispatch = { path = "../plug-plugin-work-dispatch" }
 plug-plugin-subscriptions = { path = "../plug-plugin-subscriptions" }
 axum = "0.8"
 base64 = "0.22"

@@ -2295,6 +2295,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "plug-plugin-work-dispatch"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "plug-capability-api",
+ "plug-kernel",
+ "plug-model",
+ "plug-net",
+ "plug-plugin-api",
+ "plug-std-cel",
+ "plug-std-work-lease",
+ "serde",
+ "serde_json",
+ "tokio",
+ "ulid",
+]
+
+[[package]]
 name = "plug-std"
 version = "0.1.0"
 dependencies = [
@@ -2562,6 +2580,7 @@ dependencies = [
  "plug-plugin-paseo",
  "plug-plugin-skills",
  "plug-plugin-subscriptions",
+ "plug-plugin-work-dispatch",
  "plug-std",
  "plug-store-postgres",
  "plug-store-sqlite",

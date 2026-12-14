@@ -79,14 +79,53 @@ impl SubscriptionsPlugin {
             )
             .map_err(|_| denied())?;
         }
-        drop(view);
-
         let raw = c.kernel.storage().snapshot(c.space_id).await?;
         if raw.space_meta().await?.head_rev != meta.head_rev {
             return Err(conflict());
         }
         let mut state = State::load(raw.as_ref(), now).await?;
         let empty = json!({"delivery":null});
+        if poll.queued.is_none()
+            && !matches!(
+                poll.presence,
+                Presence::Idle | Presence::Working | Presence::Starting
+            )
+        {
+            return Ok(empty);
+        }
+        if !poll
+            .queued
+            .as_ref()
+            .is_some_and(|id| state.batches.contains_key(id))
+        {
+            let request = plug_capability_api::notify::BridgePoll {
+                snapshot: raw.as_ref(),
+                view: &view,
+                subscriber: own,
+                sink: sink.as_ref(),
+                target: &target,
+                session: &poll.session,
+                queued: poll.queued.as_deref(),
+                now_ms: now,
+            };
+            for source in &self.bridge_sources {
+                if let Some(claim) = source.prepare(&request).await? {
+                    drop(raw);
+                    drop(view);
+                    c.kernel
+                        .invoke_plugin_command(
+                            &claim.actor,
+                            c.space_id,
+                            claim.checkpoint,
+                            None,
+                            false,
+                        )
+                        .await?;
+                    return Ok(json!({"delivery":claim.notification}));
+                }
+            }
+        }
+        drop(view);
         let eligible = |b: &Batch| {
             b.subscriber == own
                 && b.credential == credential
@@ -115,12 +154,6 @@ impl SubscriptionsPlugin {
                 self.checkpoint(c.kernel, c.space_id, meta.head_rev, &state)
                     .await?;
             }
-            return Ok(empty);
-        }
-        if !matches!(
-            poll.presence,
-            Presence::Idle | Presence::Working | Presence::Starting
-        ) {
             return Ok(empty);
         }
         let mut pending = state

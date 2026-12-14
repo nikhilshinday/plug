@@ -1,7 +1,7 @@
 use crate::agents::{BridgeSessionId, BridgeTarget, Presence};
 use async_trait::async_trait;
-use plug_model::{NodeId, SpaceId};
-use plug_plugin_api::StorageReader;
+use plug_model::{ApiError, NodeId, SpaceId};
+use plug_plugin_api::{ActorContext, PluginCommand, StorageReader};
 use serde::{Deserialize, Serialize};
 
 #[non_exhaustive]
@@ -37,6 +37,9 @@ pub struct Notification {
     #[serde(default)]
     pub event_rev: u64,
     pub instruction: String,
+    /// Optional structured data for adapters. Absent on reference-only notifications.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub metadata: serde_json::Value,
 }
 impl Notification {
     pub fn new(
@@ -57,6 +60,7 @@ impl Notification {
             item_count: 0,
             event_rev: 0,
             instruction: String::new(),
+            metadata: serde_json::Value::Null,
         }
     }
 }
@@ -139,4 +143,30 @@ pub trait NotificationSink: Send + Sync {
         Err(DeliveryError::Rejected)
     }
     async fn deliver(&self, req: &DeliveryRequest<'_>) -> Result<DeliveryOutcome, DeliveryError>;
+}
+
+/// An authenticated remote owner polling its current target. Trusted sources
+/// read private state from the snapshot and check references against the view.
+pub struct BridgePoll<'a> {
+    pub snapshot: &'a dyn StorageReader,
+    pub view: &'a dyn StorageReader,
+    pub subscriber: NodeId,
+    pub sink: &'a dyn NotificationSink,
+    pub target: &'a BridgeTarget,
+    pub session: &'a BridgeSessionId,
+    pub queued: Option<&'a str>,
+    pub now_ms: i64,
+}
+
+/// The poll host must commit this source's conditional checkpoint before
+/// releasing a notification. A receipt-only update has no notification.
+pub struct BridgeClaim {
+    pub actor: ActorContext,
+    pub checkpoint: PluginCommand,
+    pub notification: Option<Notification>,
+}
+
+#[async_trait]
+pub trait BridgeSource: Send + Sync {
+    async fn prepare(&self, poll: &BridgePoll<'_>) -> Result<Option<BridgeClaim>, ApiError>;
 }

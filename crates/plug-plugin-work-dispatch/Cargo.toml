@@ -1,0 +1,19 @@
+[package]
+name = "plug-plugin-work-dispatch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+plug-capability-api.workspace = true
+plug-kernel.workspace = true
+plug-model.workspace = true
+plug-net = { path = "../plug-net" }
+plug-plugin-api.workspace = true
+plug-std-cel = { path = "../plug-std-cel" }
+plug-std-work-lease = { path = "../plug-std-work-lease" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+ulid.workspace = true

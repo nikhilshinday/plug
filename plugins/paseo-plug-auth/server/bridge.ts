@@ -31,7 +31,7 @@ function active(record: AgentRecord, settings: Settings) {
 
 export class Bridge {
   private readonly session = randomUUID();
-  private readonly unsaved = new Map<string, QueueReceipt>();
+  private readonly unsaved = new Map<string, { receipt: QueueReceipt; agentId: string; expiresAtMs: number }>();
   private running?: Promise<void>;
   private stopped = false;
 
@@ -61,10 +61,17 @@ export class Bridge {
     if (!config.enabled || this.stopped) return;
     const { records: all, receipts } = await this.store.scan();
     const records = all.filter(r => active(r, config));
-    // A different selected space or server pauses a binding without retiring it.
+    // A scan can skip an unreadable record. Only a known retirement, replacement
+    // or expiry should discard the last copy of a receipt.
     if (this.unsaved.size) {
-      const keys = new Set(all.filter(r => r.phase === "active" && r.expiresAtMs > Date.now()).map(receiptKey));
-      for (const key of this.unsaved.keys()) if (!keys.has(key)) this.unsaved.delete(key);
+      const byAgent = new Map(all.map(r => [r.paseoAgentId, r]));
+      for (const [key, pending] of this.unsaved) {
+        const current = byAgent.get(pending.agentId);
+        if (pending.expiresAtMs <= Date.now() ||
+            (current && (current.phase !== "active" || receiptKey(current) !== key))) {
+          this.unsaved.delete(key);
+        }
+      }
     }
     if (!records.length) return;
     const host = await this.runtime.hostId();
@@ -83,7 +90,7 @@ export class Bridge {
         const record = local.pop();
         if (!record) return;
         const key = receiptKey(record);
-        const previous = this.unsaved.get(key) ?? receipts.get(key);
+        const previous = this.unsaved.get(key)?.receipt ?? receipts.get(key);
         const presence = previous ? undefined : await presenceFor(record.paseoAgentId);
         if (this.stopped || (!presence && !previous)) continue;
         try { await this.poll(record, presence, previous); }
@@ -110,6 +117,17 @@ export class Bridge {
     const current = await this.store.load(record.paseoAgentId);
     return current !== null && receiptKey(current) === receiptKey(record) &&
       !!active(current, await this.settings()) && !this.stopped;
+  }
+
+  private async persist(record: AgentRecord, receipt: QueueReceipt) {
+    const key = receiptKey(record);
+    try {
+      await this.store.saveReceipt(record, receipt);
+      this.unsaved.delete(key);
+    } catch {
+      // Keep trying to confirm even if the disk is still full.
+      this.unsaved.set(key, { receipt, agentId: record.paseoAgentId, expiresAtMs: record.expiresAtMs });
+    }
   }
 
   private async poll(record: AgentRecord, presence?: Presence, previous?: QueueReceipt) {
@@ -145,16 +163,21 @@ export class Bridge {
       this.unsaved.delete(receiptKey(record));
       await this.store.clearReceipt(record, receipt.deliveryId);
     };
-    if (previous) return confirm(previous);
+    if (previous) {
+      // Storage can recover before the network. Make the receipt restart-safe
+      // before the next confirmation attempt, without rewriting durable receipts.
+      if (this.unsaved.has(receiptKey(record))) {
+        if (!(await this.isCurrent(record))) return;
+        await this.persist(record, previous);
+      }
+      return confirm(previous);
+    }
     if (!presence) return;
     const n = await request();
     if (!n || n.space_id !== record.spaceId || this.stopped || !(await this.isCurrent(record))) return;
     await this.runtime.queue(host, agent, prompt(n), () => this.isCurrent(record));
     const receipt = { session: this.session, deliveryId: n.delivery_id };
-    // A local write failure must not prevent immediate confirmation. Retain
-    // the receipt in memory if the filesystem and network both fail.
-    try { await this.store.saveReceipt(record, receipt); }
-    catch { this.unsaved.set(receiptKey(record), receipt); }
+    await this.persist(record, receipt);
     await confirm(receipt);
   }
 }

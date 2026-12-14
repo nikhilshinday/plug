@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -217,6 +217,83 @@ test("local disk and network errors still allow receipt-only retry in memory", a
   await bridge.tick();
   assert.equal(listing.mock.callCount(), 0);
   assert.deepEqual(attempts, [undefined, notice.delivery_id, notice.delivery_id]);
+  assert.equal(sent.length, 1);
+});
+
+test("a recovered disk saves the original receipt before retrying confirmation and only once", async t => {
+  const { bridge, config, store, sent, runtime, root } = await setup(t);
+  const offline = t.mock.method(store, "saveReceipt", async () => { throw new Error("disk full"); });
+  t.mock.method(console, "warn", () => {});
+  const reports: { queued?: string; session: string }[] = [];
+  const persistedAtConfirmation: number[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    reports.push(JSON.parse(init.body as string));
+    if (reports.length === 1) return Response.json({ delivery: notice });
+    persistedAtConfirmation.push((await store.scan()).receipts.size);
+    if (reports.length < 5) throw new Error("network down");
+    return Response.json({ delivery: null });
+  });
+  await bridge.tick();
+  offline.mock.restore();
+  const saved = t.mock.method(store, "saveReceipt");
+  const listing = t.mock.method(runtime, "agents");
+  await bridge.tick();
+  await bridge.tick();
+  assert.equal(saved.mock.callCount(), 1);
+  const files = (await readdir(root)).filter(f => f.endsWith(".queued"));
+  assert.equal(files.length, 1);
+  const path = join(root, files[0]);
+  assert.equal((await stat(path)).mode & 0o777, 0o600);
+  assert.deepEqual(JSON.parse(await readFile(path, "utf8")), {
+    session: reports[0].session, deliveryId: notice.delivery_id,
+  });
+  await new Bridge(new AgentStore(root), async () => config, runtime).tick();
+  assert.equal(listing.mock.callCount(), 0);
+  assert.deepEqual(persistedAtConfirmation, [0, 1, 1, 1]);
+  assert.deepEqual(reports.map(r => r.queued), [undefined, ...Array(4).fill(notice.delivery_id)]);
+  assert.ok(reports.every(r => r.session === reports[0].session));
+  assert.equal(sent.length, 1);
+  await assert.rejects(readFile(path), { code: "ENOENT" });
+});
+
+test("a temporarily unreadable binding does not discard the only copy of an acceptance", async t => {
+  const { bridge, store, root, sent } = await setup(t);
+  const disk = t.mock.method(store, "saveReceipt", async () => { throw new Error("disk full"); });
+  t.mock.method(console, "warn", () => {});
+  const reports: (string | undefined)[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    reports.push(JSON.parse(init.body as string).queued);
+    if (reports.length === 2) throw new Error("network down");
+    return Response.json({ delivery: reports.length === 1 ? notice : null });
+  });
+  await bridge.tick();
+  disk.mock.restore();
+  const binding = join(root, (await readdir(root)).find(f => f.endsWith(".json"))!);
+  await chmod(binding, 0o400);
+  await bridge.tick();
+  assert.equal(reports.length, 2);
+  await chmod(binding, 0o600);
+  await bridge.tick();
+  assert.deepEqual(reports, [undefined, notice.delivery_id, notice.delivery_id]);
+  assert.equal(sent.length, 1);
+  assert.equal((await store.scan()).receipts.size, 0);
+});
+
+test("a rotated binding cannot restore an earlier acceptance to disk or report it", async t => {
+  const { bridge, store, runtime, record, sent } = await setup(t);
+  const disk = t.mock.method(store, "saveReceipt", async () => { throw new Error("disk full"); });
+  t.mock.method(console, "warn", () => {});
+  const request = t.mock.method(globalThis, "fetch", async () => Response.json({ delivery: notice }));
+  await bridge.tick();
+  disk.mock.restore();
+  const save = t.mock.method(store, "saveReceipt");
+  runtime.hostId = async () => {
+    await store.save({ ...record, mintedAtMs: record.mintedAtMs + 1 });
+    return "forge";
+  };
+  await bridge.tick();
+  assert.equal(save.mock.callCount(), 0);
+  assert.equal(request.mock.callCount(), 2);
   assert.equal(sent.length, 1);
 });
 

@@ -29,7 +29,10 @@ test("disabling after claim prevents the local send and never confirms or retrie
 test("disabling after acceptance defers confirmation until restart without a second send",
   { timeout: 30000 }, t => checkHandoff(t, "disabledAfterAcceptance"));
 
-type Scenario = "restart" | "mismatch" | "disabled" | "hostSwitch" | "disabledAfterClaim" | "disabledAfterAcceptance";
+test("disk recovery before restart preserves an accepted handoff during a network outage",
+  { timeout: 30000 }, t => checkHandoff(t, "diskRecovery"));
+
+type Scenario = "restart" | "diskRecovery" | "mismatch" | "disabled" | "hostSwitch" | "disabledAfterClaim" | "disabledAfterAcceptance";
 async function checkHandoff(t: TestContext, scenario: Scenario) {
   const root = await mkdtemp(join(tmpdir(), "plug-bridge-test-"));
   const key = join(root, "admin");
@@ -161,8 +164,8 @@ async function checkHandoff(t: TestContext, scenario: Scenario) {
     assert.deepEqual(await forge.cli.sent(), []);
     await forge.bridge.tick();
     assert.equal((await audit()).status, "queued_in_sink");
-  } else if (scenario === "restart") {
-    // Drop only the confirmation. Recover with a new store and session.
+  } else if (scenario === "restart" || scenario === "diskRecovery") {
+    // Keep the network outage confined to queue confirmations.
     const realFetch = globalThis.fetch;
     const lost = t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
       if (url.endsWith("/bridge/poll") && JSON.parse(init.body as string).queued) {
@@ -170,15 +173,24 @@ async function checkHandoff(t: TestContext, scenario: Scenario) {
       }
       return realFetch(url, init);
     });
+    if (scenario === "diskRecovery") {
+      const disk = t.mock.method(AgentStore.prototype, "saveReceipt", async () => { throw new Error("disk full"); });
+      await forge.bridge.tick();
+      disk.mock.restore();
+      assert.equal((await receiptFiles()).length, 0);
+      assert.deepEqual(await forge.cli.sent(), ["same-agent"]);
+      assert.equal((await audit()).reason, "bridge_indeterminate");
+    }
     await forge.bridge.tick();
     lost.mock.restore();
     assert.equal((await audit()).reason, "bridge_indeterminate");
-    assert.equal((await receiptFiles()).length, 1);
+    const savedBeforeRestart = await receiptFiles();
     // A failed CLI listing for a second principal must not strand the receipt.
     assert.ok(await forge.broker.provisionAgentPrincipal({ paseoAgentId: "second-agent", name: "Worker", projectId }));
     await forge.cli.failListing();
     await forge.restart().tick();
     assert.equal((await audit()).status, "queued_in_sink");
+    assert.equal(savedBeforeRestart.length, 1);
     await forge.broker.revokeAgentPrincipal("second-agent");
   } else {
     await forge.cli.respond(JSON.stringify({ agentId: "another-agent", status: "queued" }));

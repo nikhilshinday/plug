@@ -28,7 +28,9 @@ The bridge confirms acceptance only when the CLI exits successfully and its JSON
 
 After acceptance, the bridge saves the delivery ID and original session in a private mode 0600 `.queued` file. The filename binds it to the server, space, host, agent, principal and credential generation. The bridge checks the active binding again before confirming. Disabling the bridge or switching the server or space pauses confirmation. When the original route is active again, even after restart, the bridge can confirm the receipt without resending the message or requiring the agent to be online.
 
-Confirmation requires a successful response with `delivery: null` and no error. Otherwise the bridge keeps the receipt for a later pass. Confirmation and credential retirement clear the corresponding files. If receipt storage fails, the running bridge can still retry from memory. An unknown CLI outcome or a restart before the receipt is saved can leave a delivery unconfirmed. The bridge never replays ambiguous sends.
+Confirmation requires a successful response with `delivery: null` and no error. Otherwise the bridge keeps the receipt for a later pass. Confirmation and credential retirement clear the corresponding files.
+
+If storage fails, the bridge keeps the receipt in memory and still attempts confirmation. On the next poll for the original active binding, it retries saving the receipt before contacting Plug. Once storage recovers, a restart can preserve the confirmation even while Plug is unreachable. An unreadable agent record pauses the retry. A restart before the receipt is saved or an unknown CLI outcome can still leave a delivery unconfirmed. The bridge never replays ambiguous sends.
 
 Host IDs route messages. Possession of an agent key authorizes polling for that agent, so keep daemon homes private. A host ID provides no hardware attestation. If a handoff is unconfirmed, inspect the Plug inbox and Paseo queue before any manual retry. Disabling the plugin stops polling. Presence expires after 30 seconds without a heartbeat.
 

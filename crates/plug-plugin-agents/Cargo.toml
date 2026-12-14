@@ -7,6 +7,8 @@ license.workspace = true
 [dependencies]
 async-trait.workspace = true
 plug-capability-api.workspace = true
+plug-kernel.workspace = true
+tokio.workspace = true
 plug-model.workspace = true
 plug-plugin-api.workspace = true
 plug-net = { path = "../plug-net" }

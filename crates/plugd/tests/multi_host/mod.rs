@@ -82,6 +82,15 @@ async fn same_runtime_id_routes_only_to_its_host_and_claim_survives_restart() {
             json!({"plugin_id":"plug.agents","name":"providers","params":{}}),
         )
         .await;
+    // A legacy binding alone grants neither lifecycle privilege, even to an admin.
+    let hosts = f
+        .rpc(
+            "plugin.query",
+            json!({"plugin_id":"plug.agents","name":"hosts","params":{}}),
+        )
+        .await;
+    assert_eq!(hosts["can_manage"], false);
+    assert_eq!(hosts["can_spawn"], false);
     assert_eq!(providers["providers"][0]["bridge_only"], true);
     assert_eq!(providers["providers"][0]["messaging"]["queue"], true);
     let directory = f
@@ -255,3 +264,5 @@ async fn same_runtime_id_routes_only_to_its_host_and_claim_survives_restart() {
         403
     );
 }
+
+mod lifecycle;

@@ -3,7 +3,7 @@ import { principal, type Principal } from "../shared/rpc";
 import { nodeId, type Role, type Settings } from "../shared/settings";
 import { existingRole, readDelegation, reconcileGraph, type AgentInput } from "./graph";
 import { PlugRpc } from "./plugRpc";
-import { AgentStore, type AgentRecord } from "./state";
+import { AgentStore, hash, type AgentRecord } from "./state";
 
 const reads = ["read_node", "read_edge", "read_blob"];
 const writes = ["create_node", "patch_node", "link_edge", "patch_edge", "plugin_command"];
@@ -20,6 +20,9 @@ interface Options {
   automatic?: boolean;
   signal?: AbortSignal;
   existingOnly?: boolean;
+  // The lifecycle command already created this node. Only Plug's completion
+  // transaction may bind the runtime ID.
+  pending?: { node: string; host: string; settingsDigest: string; commandId: string };
   // Resolve Paseo facts inside the same queue as close/archive and manual RPCs.
   resolve?: () => Promise<Partial<AgentInput>>;
 }
@@ -56,7 +59,8 @@ export class PlugBroker {
 
   private async deactivate(record: AgentRecord, rpc: PlugRpc) {
     const node = await rpc.getNode(record.agentNodeId);
-    this.checkIdentity(record, node);
+    if (!(record.awaitingBinding && node.id === record.agentNodeId && node.node_type === "agent" &&
+        node.fields.paseo_agent_id === undefined && node.fields.role === record.role)) this.checkIdentity(record, node);
     if (node.fields.active !== false) {
       await rpc.apply(address(record.paseoAgentId, record.runtimeHostId), [
         { op: "patch_node", target: node.id, fields: { active: false } },
@@ -111,6 +115,58 @@ export class PlugBroker {
     });
   }
 
+  async validateManaged(record: AgentRecord) {
+    const rpc = await PlugRpc.connect(await this.connectionFor(record));
+    const node = await rpc.getNode(record.agentNodeId);
+    this.checkIdentity(record, node);
+    if (record.awaitingBinding || node.fields.active !== true || node.fields.role !== record.role) {
+      throw new Error("Plug principal changed.");
+    }
+  }
+
+  cancelLaunch(id: string, launch: NonNullable<Options["pending"]>) {
+    return this.ordered(id, async () => {
+      const record = await this.store.load(id);
+      if (!record || record.awaitingBinding !== launch.commandId ||
+          record.runtimeHostId !== launch.host || record.agentNodeId !== launch.node) return;
+      await this.retire(record, await PlugRpc.connect(await this.connectionFor(record)));
+    });
+  }
+
+  confirmBinding(id: string, host: string, commandId: string) {
+    return this.ordered(id, async () => {
+      const record = await this.store.load(id);
+      if (record?.awaitingBinding !== commandId || record.phase !== "active") return;
+      this.checkHost(record, host);
+      const rpc = await PlugRpc.connect(await this.connectionFor(record));
+      this.checkIdentity(record, await rpc.getNode(record.agentNodeId));
+      await this.store.save({ ...record, awaitingBinding: undefined });
+    });
+  }
+
+  async validateSpawn(input: Omit<AgentInput, "paseoAgentId">, pending: NonNullable<Options["pending"]>) {
+    const config = await this.settings();
+    if (hash(JSON.stringify(config)) !== pending.settingsDigest || !config.enabled || !config.allowSpawn ||
+        await this.localHost() !== pending.host) throw new Error("Host configuration changed.");
+    const rpc = await PlugRpc.connect(config);
+    await rpc.requireBridge();
+    await this.pendingNode(rpc, pending.node, input);
+  }
+
+  private async pendingNode(rpc: PlugRpc, id: string, input: Omit<AgentInput, "paseoAgentId">) {
+    const node = await rpc.getNode(id);
+    if (node.id !== id || node.node_type !== "agent" || node.fields.name !== input.name ||
+        node.fields.active !== true || node.fields.role !== input.role || node.fields.provider !== input.provider ||
+        node.fields.model !== input.model || node.fields.paseo_agent_id !== undefined) {
+      throw new Error("Spawn principal does not match the pending command.");
+    }
+    if (input.projectId && !(await rpc.outgoing(id)).some(edge => edge.kind === "assigned_to" &&
+        edge.to.kind === "local" && edge.to.value === input.projectId)) {
+      throw new Error("Spawn assignment changed.");
+    }
+    return node;
+  }
+
   provisionAgentPrincipal(initial: AgentInput, options: Options = {}): Promise<Principal | null> {
     const id = initial.paseoAgentId;
     return this.ordered(id, async () => {
@@ -134,7 +190,14 @@ export class PlugBroker {
       if (input.projectId) nodeId.parse(input.projectId);
       const rpc = await PlugRpc.connect(config);
       if (runtimeHostId) await rpc.requireBridge();
-      const node = record ? await rpc.getNode(record.agentNodeId) : await rpc.findAgent(qualified);
+      const pending = options.pending;
+      if (pending && (record || host !== pending.host || hash(JSON.stringify(config)) !== pending.settingsDigest ||
+          !config.allowSpawn || await rpc.findAgent(qualified))) {
+        throw new Error("Launch route is no longer eligible.");
+      }
+      const node = pending ? await this.pendingNode(rpc, pending.node, input)
+        : record ? await rpc.getNode(record.agentNodeId) : await rpc.findAgent(qualified);
+      if (record?.awaitingBinding && options.existingOnly && node?.fields.paseo_agent_id === undefined) return null;
       if (record && node) this.checkIdentity(record, node);
       const role = input.role ?? record?.role ?? existingRole(node) ?? config.defaultAgentRole;
       const projectId = input.projectId ?? record?.projectId ?? null;
@@ -148,9 +211,9 @@ export class PlugBroker {
         if (node) Object.assign(node, await rpc.getNode(node.id));
       }
       if (options.signal?.aborted) throw new Error("Paseo cancelled the agent launch.");
-      const graph = await reconcileGraph(rpc, { ...input, projectId }, config, node, role, runtimeHostId);
+      const graph = await reconcileGraph(rpc, { ...input, projectId }, config, node, role, runtimeHostId, !!pending);
       if (record) {
-        const updated = { ...record, ...graph, projectId, provisionerTokenFile: config.provisionerTokenFile };
+        const updated = { ...record, ...graph, projectId, awaitingBinding: undefined, provisionerTokenFile: config.provisionerTokenFile };
         await this.store.save(updated);
         return principal.parse(updated);
       }
@@ -160,6 +223,7 @@ export class PlugBroker {
       const expiresAtMs = mintedAtMs + Math.ceil(config.tokenTtlHours * 3_600_000);
       let next: AgentRecord = {
         paseoAgentId: id, runtimeHostId, ...graph, role, projectId, mintedAtMs, expiresAtMs,
+        ...(pending && { awaitingBinding: pending.commandId }),
         phase: "minting", tokenPrefix: null, plugServerUrl: config.plugServerUrl,
         spaceId: config.spaceId, provisionerTokenFile: config.provisionerTokenFile,
       };

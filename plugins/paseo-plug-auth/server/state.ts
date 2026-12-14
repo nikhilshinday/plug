@@ -9,6 +9,7 @@ import { serverUrl, spaceId, ulid } from "../shared/settings";
 
 const recordSchema = principal.extend({
   paseoAgentId: runtimeId, runtimeHostId: runtimeId.optional(),
+  awaitingBinding: z.string().min(1).optional(),
   tokenPrefix: z.string().min(1).nullable(),
   plugServerUrl: serverUrl, spaceId, provisionerTokenFile: z.string().min(1),
 });
@@ -132,6 +133,26 @@ export class AgentStore {
         if (id.success) await this.clearReceipt(record, id.data);
       }
     }
+  }
+
+  // One outstanding lifecycle result per connection. Save only the sanitized
+  // receipt, never the prompt, command payload or a credential.
+  async lifecycleReceipt(route: string): Promise<unknown> {
+    try {
+      await this.checkDirectory();
+      return JSON.parse(await privateFile(join(this.directory, hash(route) + ".completion")));
+    } catch (error) {
+      if (missing(error)) return null;
+      throw error;
+    }
+  }
+
+  async setLifecycleReceipt(route: string, receipt: object | null) {
+    await mkdir(this.directory, { recursive: true, mode: 0o700 });
+    await this.checkDirectory();
+    const path = join(this.directory, hash(route) + ".completion");
+    if (receipt) await writePrivate(path, JSON.stringify(receipt));
+    else await rm(path, { force: true });
   }
 
   async save(record: AgentRecord) {

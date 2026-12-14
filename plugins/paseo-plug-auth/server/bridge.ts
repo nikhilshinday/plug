@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { nodeId, spaceId, ulid, type Settings } from "../shared/settings";
+import { managementEnabled, type LifecycleBridge } from "./lifecycle";
 import type { Presence, Runtime } from "./localPaseo";
 import { AgentStore, privateFile, receiptKey, type AgentRecord, type QueueReceipt } from "./state";
 
@@ -24,7 +25,7 @@ function prompt(n: z.infer<typeof notice>) {
 }
 
 function active(record: AgentRecord, settings: Settings) {
-  return settings.enabled && record.phase === "active" && record.runtimeHostId &&
+  return settings.enabled && record.phase === "active" && !record.awaitingBinding && record.runtimeHostId &&
     record.plugServerUrl === settings.plugServerUrl && record.spaceId === settings.spaceId &&
     record.tokenPrefix && record.expiresAtMs > Date.now();
 }
@@ -33,18 +34,20 @@ export class Bridge {
   private readonly session = randomUUID();
   private readonly unsaved = new Map<string, { receipt: QueueReceipt; agentId: string; expiresAtMs: number }>();
   private running?: Promise<void>;
+  private controlling?: Promise<void>;
   private stopped = false;
 
   constructor(
     private readonly store: AgentStore,
     private readonly settings: () => Promise<Settings>,
     private readonly runtime: Runtime,
+    private readonly lifecycle?: LifecycleBridge,
   ) {}
 
   start() {
     const timer = setInterval(() => {
       if (this.running) return;
-      this.running = this.tick().catch(() => {
+      this.running = this.tick(true).catch(() => {
         console.warn("Plug bridge paused. Check host settings and local Paseo availability.");
       }).finally(() => { this.running = undefined; });
     }, 10_000);
@@ -53,10 +56,11 @@ export class Bridge {
       clearInterval(timer);
       this.stopped = true;
       await this.running;
+      await this.controlling;
     };
   }
 
-  async tick() {
+  async tick(background = false) {
     const config = await this.settings();
     if (!config.enabled || this.stopped) return;
     const { records: all, receipts } = await this.store.scan();
@@ -78,8 +82,17 @@ export class Bridge {
         }
       }
     }
-    if (!records.length) return;
+    const manage = this.lifecycle && managementEnabled(config);
+    if (!records.length && !manage) return;
     const host = await this.runtime.hostId();
+    if (manage && this.lifecycle) {
+      // A slow launch must not block presence heartbeats or queue receipts.
+      // Only one lifecycle claim can be in flight on this host.
+      this.controlling ??= this.lifecycle.tick(config, host, this.session, () => this.stopped)
+        .catch(() => { console.warn("Plug lifecycle bridge paused. Check host settings and availability."); })
+        .finally(() => { this.controlling = undefined; });
+      if (!background) await this.controlling;
+    }
     const local = records.filter(r => r.runtimeHostId === host);
     if (!local.length) return;
     // Confirm an existing handoff with its original session even if listing

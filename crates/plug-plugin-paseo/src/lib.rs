@@ -2,6 +2,7 @@
 use async_trait::async_trait;
 use plug_capability_api::{agents::*, notify::Acceptance};
 use serde::Deserialize;
+use serde_json::Value;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -9,6 +10,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{process::Command, sync::Mutex};
+
+pub const PROVIDER_ID: &str = "paseo";
 
 pub struct PaseoProvider {
     id: ProviderId,
@@ -54,7 +57,11 @@ async fn list_json<T: serde::de::DeserializeOwned>(
     args: &[&str],
 ) -> Result<T, AgentError> {
     let out = tokio::time::timeout(
-        Duration::from_secs(10),
+        Duration::from_secs(if args.starts_with(&["agent", "run"]) {
+            60
+        } else {
+            10
+        }),
         Command::new(bin)
             .args(args)
             .stdin(Stdio::null())
@@ -74,7 +81,7 @@ async fn list_json<T: serde::de::DeserializeOwned>(
 impl PaseoProvider {
     pub fn new(bin: Option<PathBuf>) -> Self {
         Self {
-            id: ProviderId::new("paseo").unwrap(),
+            id: ProviderId::new(PROVIDER_ID).unwrap(),
             bin: bin.or_else(discover_paseo_bin),
             cache: Mutex::new(None),
         }
@@ -217,6 +224,10 @@ impl AgentManagement for PaseoProvider {
         let mut caps = ManagementCaps::default();
         caps.list = true;
         caps.inspect = true;
+        caps.workspaces = true;
+        caps.spawn = self.bin.as_ref().is_some_and(|bin| bin.is_file());
+        caps.stop = caps.spawn;
+        caps.archive = caps.spawn;
         caps
     }
     async fn list(&self, filter: &AgentFilter) -> Result<Vec<RuntimeAgent>, AgentError> {
@@ -232,6 +243,123 @@ impl AgentManagement for PaseoProvider {
                         .is_none_or(|id| a.workspace.as_ref().is_some_and(|w| &w.id == id))
             })
             .collect())
+    }
+    async fn list_workspaces(&self) -> Result<Vec<WorkspaceRef>, AgentError> {
+        let rows: Vec<WorkspaceRow> = list_json(
+            self.bin.as_deref().ok_or(AgentError::Unavailable)?,
+            &["workspace", "--json", "ls"],
+        )
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                WorkspaceRef::new(
+                    row.workspace_id,
+                    row.title
+                        .and_then(display_label)
+                        .or_else(|| row.name.and_then(display_label)),
+                )
+            })
+            .collect())
+    }
+    async fn spawn_agent(&self, spec: &SpawnAgentSpec) -> Result<RuntimeAgentId, AgentError> {
+        let bin = self.bin.as_deref().ok_or(AgentError::Unavailable)?;
+        if !spec.features.is_empty() || !spec.metadata.is_empty() {
+            return Err(AgentError::Unsupported);
+        }
+        // --workspace resolves an exact, existing workspace. An empty or
+        // whitespace-only ID would make the CLI create a workspace at cwd.
+        if spec.workspace_id.is_empty()
+            || spec.workspace_id.trim() != spec.workspace_id
+            || !self
+                .list_workspaces()
+                .await?
+                .iter()
+                .any(|w| w.id == spec.workspace_id)
+        {
+            return Err(AgentError::Rejected);
+        }
+        let provider = spec.runtime_provider.as_str();
+        let models: Vec<Value> = list_json(
+            bin,
+            &["provider", "models", provider, "--thinking", "--json"],
+        )
+        .await?;
+        if !models.iter().any(|m| {
+            m["id"] == spec.model
+                && spec.thinking_option_id.as_ref().is_none_or(|id| {
+                    m["thinkingOptionIds"]
+                        .as_array()
+                        .is_some_and(|ids| ids.iter().any(|v| v == id))
+                })
+        }) {
+            return Err(AgentError::Rejected);
+        }
+        let mut args = vec![
+            "agent",
+            "run",
+            "--json",
+            "--no-wait",
+            "--workspace",
+            &spec.workspace_id,
+            "--provider",
+            provider,
+            "--model",
+            &spec.model,
+            "--title",
+            &spec.name,
+        ];
+        if let Some(option) = &spec.thinking_option_id {
+            args.extend(["--thinking", option.as_str()]);
+        }
+        args.extend(["--", &spec.initial_prompt]);
+        let result: Value = list_json(bin, &args).await?;
+        if !result["error"].is_null()
+            || result["provider"] != provider
+            || !matches!(result["status"].as_str(), Some("created" | "running"))
+        {
+            return Err(AgentError::Rejected);
+        }
+        *self.cache.lock().await = None;
+        serde_json::from_value(result["agentId"].clone()).map_err(|_| AgentError::Rejected)
+    }
+    async fn stop_agent(&self, id: &RuntimeAgentId) -> Result<(), AgentError> {
+        *self.cache.lock().await = None;
+        let agent = self.inspect(id).await?;
+        if agent.presence == Presence::Idle {
+            return Ok(());
+        }
+        let result: Value = list_json(
+            self.bin.as_deref().ok_or(AgentError::Unavailable)?,
+            &["agent", "stop", "--json", id.as_str()],
+        )
+        .await?;
+        *self.cache.lock().await = None;
+        if !result["error"].is_null()
+            || result["stoppedCount"] != 1
+            || result["agentIds"] != serde_json::json!([id])
+        {
+            return Err(AgentError::Rejected);
+        }
+        Ok(())
+    }
+    async fn archive_agent(&self, id: &RuntimeAgentId) -> Result<(), AgentError> {
+        // The CLI also accepts names and prefixes. Require an exact inventory ID.
+        *self.cache.lock().await = None;
+        self.inspect(id).await?;
+        let result: Value = list_json(
+            self.bin.as_deref().ok_or(AgentError::Unavailable)?,
+            &["agent", "archive", "--json", id.as_str()],
+        )
+        .await?;
+        *self.cache.lock().await = None;
+        if !result["error"].is_null()
+            || result["agentId"] != id.as_str()
+            || result["status"] != "archived"
+        {
+            return Err(AgentError::Rejected);
+        }
+        Ok(())
     }
     async fn inspect(&self, id: &RuntimeAgentId) -> Result<RuntimeAgent, AgentError> {
         self.agents()

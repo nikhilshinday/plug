@@ -3,12 +3,15 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
+import type { PluginServerContext } from "@getpaseo/plugin/server";
+import contribute from "../../index.server";
 import { settingsSchema } from "../../shared/settings";
+import { LifecycleBridge } from "../lifecycle";
 import { Bridge } from "../bridge";
 import { PlugBroker } from "../plugBroker";
 import { AgentStore } from "../state";
@@ -35,14 +38,32 @@ test("disk recovery before restart preserves an accepted handoff during a networ
 test("a host switch after acceptance defers confirmation until the original host returns",
   { timeout: 30000 }, t => checkHandoff(t, "hostSwitchAfterAcceptance"));
 
-type Scenario = "restart" | "diskRecovery" | "mismatch" | "disabled" | "hostSwitch" | "hostSwitchAfterAcceptance" | "disabledAfterClaim" | "disabledAfterAcceptance";
+test("lifecycle host advertises, rejects altered commands and provisions only the requested principal",
+  { timeout: 30000 }, t => checkHandoff(t, "lifecycle"));
+
+test("the real open hook consumes each launch label once and supplies a key before the first turn",
+  { timeout: 30000 }, t => checkHandoff(t, "hooks"));
+
+test("a launch failure after the open hook retires that command's pending key",
+  { timeout: 30000 }, t => checkHandoff(t, "lostLaunch"));
+
+type Scenario = "lostLaunch" | "hooks" | "lifecycle" | "restart" | "diskRecovery" | "mismatch" | "disabled" | "hostSwitch" | "hostSwitchAfterAcceptance" | "disabledAfterClaim" | "disabledAfterAcceptance";
 async function checkHandoff(t: TestContext, scenario: Scenario) {
   const root = await mkdtemp(join(tmpdir(), "plug-bridge-test-"));
   const key = join(root, "admin");
   const spaceId = "bridge-test";
+  const doc = JSON.parse(await readFile(resolve("../../ontologies/buildbetter-v2.json"), "utf8"));
+  const withHooks = scenario === "hooks" || scenario === "lostLaunch";
+  if (scenario === "lifecycle" || withHooks) {
+    const patch = JSON.parse(await readFile(resolve("server/__tests__/lifecycle.fixture.json"), "utf8"));
+    doc.plugins["plug.agents"] = patch["plug.agents"];
+    doc.plugins["std.cel"].policies.push(...patch["std.cel"].policies);
+  }
+  const fixture = join(root, "fixture.json");
+  await writeFile(fixture, JSON.stringify(doc));
   const server = spawn(resolve(process.env.PLUGD_TEST_BIN ?? "../../target/debug/plugd"), [
     "--listen", "127.0.0.1:0", "--sqlite", join(root, "db"),
-    "--bootstrap-space", spaceId, "--bootstrap-ontology", resolve("../../ontologies/buildbetter-v2.json"),
+    "--bootstrap-space", spaceId, "--bootstrap-ontology", fixture,
     "--bootstrap-admin-token-file", key, "--no-paseo", "--no-skills", "--no-editorial-guard",
   ], { cwd: root, env: { HOME: root, PATH: "/usr/bin:/bin" }, stdio: ["ignore", "ignore", "pipe"] });
   t.after(async () => {
@@ -79,6 +100,139 @@ async function checkHandoff(t: TestContext, scenario: Scenario) {
   const config = settingsSchema.parse({ enabled: true, plugServerUrl, spaceId, provisionerTokenFile: key,
     defaultHumanSponsorNodeId: human });
   const makeHost = await disposablePaseo(t);
+  if (scenario === "lifecycle" || withHooks) {
+    const cli = await makeHost("north", "unrelated");
+    const seedHost = await rpc("tx.apply", { changeset: { ops: [{ op: "create_node", node_type: "agent",
+      fields: { active: true, role: "observer", name: "North bridge", paseo_agent_id: "north/bridge" } }] } });
+    const owner = await rpc("auth.api_key.mint", { actor_id: "bridge:north", principal_node_id: seedHost.results[0].node_id,
+      caveats: { allowed_actions: ["read_node"] } });
+    const writer = await rpc("auth.api_key.mint", { actor_id: "human:operator", principal_node_id: human });
+    const hostTokenFile = join(root, "host");
+    await writeFile(hostTokenFile, owner.token, { mode: 0o600 });
+    const settings = settingsSchema.parse({ ...config, hostTokenFile, allowSpawn: true, allowStop: true, allowArchive: true,
+      allowedWorkspaces: ["ws", "missing"], allowedModels: ["astra"], allowedProviders: ["codex", "disabled"], allowedRoles: ["worker"] });
+    const read = async () => settings;
+    const broker = new PlugBroker(join(cli.home, "plug-auth"), read, () => cli.runtime.hostId());
+    let bridge = new Bridge(broker.store, read, cli.runtime, new LifecycleBridge(cli.runtime, broker, read));
+    type Handler = (payload: any, context: any) => Promise<any>;
+    const hooks = new Map<string, Handler>();
+    if (withHooks) {
+      // Drive the registered bridge manually while the disposable CLI waits
+      // for the SDK hook. The server uses the same daemon home as the fixture.
+      const previous = process.env.PASEO_HOME;
+      process.env.PASEO_HOME = cli.home;
+      const start = t.mock.method(Bridge.prototype, "start", function (this: Bridge) {
+        bridge = this;
+        return async () => {};
+      });
+      try {
+        t.after(contribute({
+          registerSettings: () => ({ read: async () => ({ status: "ready", values: settings }) }),
+          addHook: (name: string, fn: Handler) => { hooks.set(name, fn); },
+          handle: () => {},
+        } as unknown as PluginServerContext));
+      } finally {
+        start.mock.restore();
+        if (previous === undefined) delete process.env.PASEO_HOME;
+        else process.env.PASEO_HOME = previous;
+      }
+    }
+    const call = (name: string, params: object = {}) => rpc(name.startsWith("agent.") ? "plugin.command" : "plugin.query",
+      { plugin_id: "plug.agents", name, params }, writer.token);
+    await bridge.tick();
+    const { hosts } = await call("hosts");
+    assert.equal(hosts.length, 1);
+    assert.deepEqual(hosts[0].workspaces, [{ id: "ws", title: "Studio" }]);
+    assert.deepEqual(hosts[0].providers, [{ id: "codex", models: [{ id: "astra", thinking_options: ["high", "low"], features: [] }] }]);
+    assert.equal(hosts[0].supports_spawn, true);
+    const prompt = "--cwd /private $(echo test) ; exit";
+    const spec = { name: "Worker", role: "worker", runtime_provider: "codex", model: "astra", thinking_option_id: "high",
+      initial_prompt: prompt, project_id: projectId, workspace_id: "ws" };
+    const params = { host_id: "north", spec };
+    await assert.rejects(call("agent.spawn", { ...params, spec: { ...spec, model: "hidden" } }));
+    const rejected = await call("agent.spawn", params);
+    const realFetch = globalThis.fetch;
+    const changed = t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      const response = await realFetch(url, init);
+      if (!url.endsWith("/commands/poll")) return response;
+      const body = await response.json();
+      body.commands[0].spec.workspace_id = "unlisted";
+      return Response.json(body);
+    });
+    await bridge.tick();
+    changed.mock.restore();
+    assert.equal((await call("lifecycle", { command_id: rejected.command_id })).commands[0].status, "failed");
+    assert.equal(await cli.actions(), "");
+    const created = await call("agent.spawn", params);
+    const target = { agent_node_id: created.agent_node_id };
+    const ack = t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      if (url.endsWith("/complete")) throw new Error("lost response");
+      return realFetch(url, init);
+    });
+    t.mock.method(console, "warn", () => {});
+    if (withHooks) {
+      const context = { paseo: { hosts: { list: async () => ({ self: { serverId: "north" } }) } } };
+      const open = (label: string) => hooks.get("agent.open.before")!({ request: {
+        agentId: "made", workspaceId: "ws", provider: "codex", reason: "create", purpose: "interactive",
+        labels: { "plug.spawn": label }, tools: [], env: {},
+      } }, context);
+      await assert.rejects(open("forged"), /Unrecognized lifecycle launch/);
+      if (scenario === "lostLaunch") await cli.failLaunch();
+      await cli.waitForOpen();
+      const pending = bridge.tick();
+      try {
+        let label: string | undefined;
+        for (let i = 0; i < 300 && !label; i++) {
+          label = /plug\.spawn=([a-f0-9-]+)/.exec(await cli.actions())?.[1];
+          if (!label) await sleep(20);
+        }
+        assert.ok(label);
+        const launch = await open(label);
+        assert.equal(launch.env.PLUG_TOKEN_FILE, broker.store.tokenPath("made"));
+        assert.equal((await broker.store.load("made"))?.agentNodeId, target.agent_node_id);
+        await assert.rejects(open(label), /Unrecognized lifecycle launch/);
+        await hooks.get("agent.create.after")!({ agent: { id: "made" } }, context);
+      } finally {
+        await cli.finishOpen();
+        await pending;
+      }
+    } else {
+      await bridge.tick();
+    }
+    ack.mock.restore();
+    const record = await broker.store.load("made");
+    if (scenario === "lostLaunch") {
+      assert.equal(record, null);
+      await assert.rejects(readFile(broker.store.tokenPath("made")), { code: "ENOENT" });
+      assert.equal((await rpc("node.get", { node_id: created.agent_node_id })).fields.active, false);
+      await bridge.tick();
+      assert.equal((await call("lifecycle", { command_id: created.command_id })).commands[0].status, "failed");
+      assert.equal((await cli.actions()).split("\n").filter(s => s === "run").length, 1);
+      return;
+    }
+    assert.equal(record?.agentNodeId, created.agent_node_id);
+    assert.ok(record && await broker.store.hasToken(record));
+    assert.equal((await rpc("node.get", { node_id: created.agent_node_id })).fields.paseo_agent_id, undefined);
+    assert.equal(record.awaitingBinding, created.command_id);
+    // Replay the saved result from a new session without a second launch.
+    await new Bridge(broker.store, read, cli.runtime, new LifecycleBridge(cli.runtime, broker, read)).tick();
+    assert.equal((await broker.store.load("made"))?.awaitingBinding, undefined);
+    assert.equal((await call("lifecycle", { command_id: created.command_id })).commands[0].status, "succeeded");
+    assert.equal((await rpc("node.get", { node_id: created.agent_node_id })).fields.paseo_agent_id, "north/made");
+    const args = await cli.actions();
+    assert.equal(args.split("\n").filter(s => s === "run").length, 1);
+    assert.ok(args.endsWith("--\n" + prompt + "\n"));
+    assert.equal((await call("directory")).agents.find((a: any) => a.principal_id === created.agent_node_id).host_id, "north");
+    for (const action of ["stop", "archive"]) {
+      const op = await call("agent." + action, target);
+      await bridge.tick();
+      assert.equal((await call("lifecycle", { command_id: op.command_id })).commands[0].status, "succeeded");
+      assert.ok((await cli.actions()).includes(action + "\n--json\nmade"));
+    }
+    assert.equal((await rpc("node.get", { node_id: created.agent_node_id })).fields.active, false);
+    assert.equal(await broker.store.load("made"), null);
+    return;
+  }
   async function provision(host: string) {
     const cli = await makeHost(host, "same-agent");
     const broker = new PlugBroker(join(root, host), async () => config, () => cli.runtime.hostId());

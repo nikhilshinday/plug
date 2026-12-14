@@ -212,9 +212,10 @@ export class Demo implements DemoTransport {
       case "plugin.query": {
         const params = p.params as Fields;
         if (p.plugin_id === "plug.agents") {
+          if (p.name === "hosts") return { hosts: [], can_spawn: true, can_manage: false };
           if (p.name === "providers") return {providers: [{id: "preview", display_name: "Demo provider"}]};
           const agents = this.data.nodes.filter(n => n.node_type === "agent" && n.fields.active !== false);
-          if (p.name === "directory") return {agents: agents.map(n => ({principal_id: n.id, provider: "preview"}))};
+          if (p.name === "directory") return {agents: agents.map(n => ({principal_id: n.id, name: n.fields.name, role: n.fields.role, provider: "preview", presence: "idle"}))};
           if (p.name === "presence") return {presence: agents.filter(n => (params.principal_ids as string[])?.includes(n.id))
             .map(n => ({principal_id: n.id, provider: "preview", presence: "idle"}))};
         }

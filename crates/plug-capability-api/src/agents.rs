@@ -1,5 +1,6 @@
 use crate::notify::Acceptance;
 use async_trait::async_trait;
+use plug_model::{ActorId, NodeId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -192,6 +193,131 @@ pub struct SpawnSpec {
     pub options: BTreeMap<String, Value>,
 }
 
+/// A workspace is selected by opaque ID. The runtime owns its location.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdvertisedWorkspace {
+    pub id: String,
+    pub title: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdvertisedModel {
+    pub id: String,
+    #[serde(default)]
+    pub thinking_options: Vec<String>,
+    #[serde(default)]
+    pub features: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdvertisedProvider {
+    pub id: ProviderId,
+    pub models: Vec<AdvertisedModel>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostCapabilities {
+    pub host_id: RuntimeHostId,
+    pub provider: ProviderId,
+    pub display_name: String,
+    pub workspaces: Vec<AdvertisedWorkspace>,
+    pub providers: Vec<AdvertisedProvider>,
+    pub allowed_roles: Vec<String>,
+    pub supports_spawn: bool,
+    pub supports_stop: bool,
+    pub supports_archive: bool,
+    pub observed_at_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpawnAgentSpec {
+    pub name: String,
+    pub role: String,
+    pub workspace_id: String,
+    pub runtime_provider: ProviderId,
+    pub model: String,
+    pub thinking_option_id: Option<String>,
+    #[serde(default)]
+    pub features: Vec<String>,
+    pub initial_prompt: String,
+    pub project_id: Option<NodeId>,
+    #[serde(default)]
+    pub metadata: BTreeMap<String, Value>,
+}
+
+impl HostCapabilities {
+    pub fn allows_spawn(&self, spec: &SpawnAgentSpec) -> bool {
+        self.supports_spawn
+            && self.allowed_roles.contains(&spec.role)
+            && self.workspaces.iter().any(|w| w.id == spec.workspace_id)
+            && self.providers.iter().any(|p| {
+                p.id == spec.runtime_provider
+                    && p.models.iter().any(|m| {
+                        m.id == spec.model
+                            && spec
+                                .thinking_option_id
+                                .as_ref()
+                                .is_none_or(|id| m.thinking_options.contains(id))
+                            && spec.features.iter().all(|f| m.features.contains(f))
+                    })
+            })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LifecycleCommandKind {
+    Spawn,
+    Stop,
+    Archive,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LifecycleStatus {
+    Pending,
+    Claimed,
+    Succeeded,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompletionStatus {
+    Succeeded,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LifecycleCommand {
+    pub command_id: String,
+    /// An absent host identifies the local management adapter.
+    pub host_id: Option<RuntimeHostId>,
+    pub agent_node_id: NodeId,
+    pub kind: LifecycleCommandKind,
+    pub requested_by: ActorId,
+    pub created_at_ms: i64,
+    pub status: LifecycleStatus,
+    pub spec: Option<SpawnAgentSpec>,
+    pub runtime_agent_id: Option<RuntimeAgentId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LifecycleCommandResult {
+    pub status: CompletionStatus,
+    pub runtime_agent_id: Option<RuntimeAgentId>,
+    pub host_id: Option<RuntimeHostId>,
+    pub error: Option<String>,
+    pub completed_at_ms: i64,
+}
+
 #[async_trait]
 pub trait AgentManagement: Send + Sync {
     fn provider_id(&self) -> &ProviderId;
@@ -202,6 +328,15 @@ pub trait AgentManagement: Send + Sync {
     async fn list(&self, filter: &AgentFilter) -> Result<Vec<RuntimeAgent>, AgentError>;
     async fn inspect(&self, id: &RuntimeAgentId) -> Result<RuntimeAgent, AgentError>;
     async fn list_workspaces(&self) -> Result<Vec<WorkspaceRef>, AgentError> {
+        Err(AgentError::Unsupported)
+    }
+    async fn spawn_agent(&self, _spec: &SpawnAgentSpec) -> Result<RuntimeAgentId, AgentError> {
+        Err(AgentError::Unsupported)
+    }
+    async fn stop_agent(&self, _id: &RuntimeAgentId) -> Result<(), AgentError> {
+        Err(AgentError::Unsupported)
+    }
+    async fn archive_agent(&self, _id: &RuntimeAgentId) -> Result<(), AgentError> {
         Err(AgentError::Unsupported)
     }
     async fn spawn(&self, _spec: &SpawnSpec) -> Result<RuntimeAgent, AgentError> {
@@ -271,6 +406,29 @@ impl SpawnSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn spawn_choices_belong_to_the_selected_model() {
+        let mut host: HostCapabilities = serde_json::from_value(serde_json::json!({
+            "host_id":"host","display_name":"Test","provider":"demo",
+            "supports_spawn":true,"supports_stop":false,"supports_archive":false,
+            "observed_at_ms":0,"workspaces":[{"id":"desk","title":"Desk"}],"allowed_roles":["worker"],
+            "providers":[{"id":"local","models":[{"id":"one","features":["batch"],"thinking_options":["slow"]},
+                {"id":"two","features":["other"],"thinking_options":["fast"]}]}]
+        })).unwrap();
+        let mut spec: SpawnAgentSpec = serde_json::from_value(serde_json::json!({
+            "role":"worker","name":"Test","model":"one","runtime_provider":"local","workspace_id":"desk",
+            "features":["batch"],"thinking_option_id":"slow","initial_prompt":"Task"
+        })).unwrap();
+        assert!(host.allows_spawn(&spec));
+        spec.thinking_option_id = Some("fast".into());
+        assert!(!host.allows_spawn(&spec));
+        spec.thinking_option_id = None;
+        spec.features = vec!["other".into()];
+        assert!(!host.allows_spawn(&spec));
+        spec.features.clear();
+        host.supports_spawn = false;
+        assert!(!host.allows_spawn(&spec));
+    }
     #[test]
     fn wire_ids_cannot_bypass_validation() {
         for bad in ["", "--help", "x/y", "a b", "a\nb", &"x".repeat(129)] {

@@ -82,6 +82,7 @@ impl ExtensionOptions {
         }
         let agents = Arc::new(
             AgentsPlugin::new(messaging, management)
+                .with_sink_alias(plug_plugin_paseo::PROVIDER_ID)
                 .with_evaluator(Arc::new(plug_std::cel::CelEvaluator)),
         );
         cfg.extra_graph_plugins.push(agents.clone());

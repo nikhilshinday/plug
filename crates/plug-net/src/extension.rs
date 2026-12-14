@@ -61,6 +61,17 @@ pub trait PluginExtension: Send + Sync {
 
     fn start(&self, _kernel: Arc<Kernel>, _stop: tokio::sync::watch::Receiver<bool>) {}
 
+    /// Optional receipt fields derived solely from a successful command and
+    /// its commit. Replays produce the same receipt. Core commit fields win.
+    fn command_fields(
+        &self,
+        _name: &str,
+        _params: &Value,
+        _commit: &plug_model::Commit,
+    ) -> serde_json::Map<String, Value> {
+        Default::default()
+    }
+
     /// Dispatch a GET or POST in this extension's namespace.
     async fn http(&self, _ctx: PluginRequestContext<'_>) -> Result<Value, ApiError> {
         Err(missing("unknown plugin route"))

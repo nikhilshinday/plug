@@ -41,12 +41,16 @@ export async function mockPlug() {
   const keys = new Map<string, Mint>();
   const ledger = new Map<string, { params: string; result: object }>();
   const calls: string[] = [];
-  const faults = { dropMintReply: false, dropTxReply: false, rejectDeactivate: false, rejectRevoke: false };
+  const faults = { noBridge: false, dropMintReply: false, dropTxReply: false, rejectDeactivate: false, rejectRevoke: false };
   const events: { onMint?: () => void } = {};
   let rev = 1;
 
   function rpc(method: string, raw: unknown) {
     calls.push(method);
+    if (method === "plugin.query" && !faults.noBridge) {
+      assert.deepEqual(raw, { plugin_id: "plug.subscriptions", name: "bridge", params: {} });
+      return { protocol: 1, sinks: ["agent"] };
+    }
     if (method === "node.get") {
       const { node_id } = z.strictObject({ node_id: nodeId }).parse(raw);
       const n = nodes.get(node_id);

@@ -187,6 +187,8 @@ impl Settings {
 }
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Batch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge: Option<BridgeDelivery>,
     #[serde(default)]
     pub thread_id: Option<NodeId>,
     #[serde(default)]

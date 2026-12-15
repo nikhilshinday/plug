@@ -456,3 +456,66 @@ async fn obligation_helpers_agree_on_mixed_gates_replacements_and_stale_response
         );
     }
 }
+
+#[tokio::test]
+async fn work_lease_active_is_holder_independent_and_expires_at_the_deadline() {
+    use plug_std_work_lease::{CLAIMABLE, WorkLeasePlugin};
+    let kernel = Kernel::with_clock_and_config(
+        Arc::new(InMemoryStorageDriver::new()),
+        Arc::new(SimClock::new(100)),
+        Default::default(),
+        vec![],
+        vec![Arc::new(AllowAllAuthorization)],
+        vec![Arc::new(WorkLeasePlugin)],
+        vec![],
+    );
+    let mut doc = ontology(json!({}));
+    doc.node_types
+        .get_mut(&"record".into())
+        .unwrap()
+        .compose
+        .push(TraitUse {
+            trait_key: CLAIMABLE.into(),
+            config: Value::Null,
+        });
+    kernel
+        .create_space(&admin(), space(), doc, None)
+        .await
+        .unwrap();
+    let id = apply(&kernel, &admin(), vec![create(json!({}))])
+        .await
+        .unwrap()
+        .results[0]
+        .node_id
+        .unwrap();
+    kernel
+        .invoke_plugin_command(
+            &admin(),
+            &space(),
+            PluginCommand {
+                plugin_id: plug_std_work_lease::PLUGIN_ID.into(),
+                name: "lease.claim".into(),
+                params: json!({"node_id":id,"ttl_ms":10}),
+            },
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    let reader = kernel.storage().snapshot(&space()).await.unwrap();
+    let ctx = ExprEvalCtx {
+        reader: reader.as_ref(),
+        actor: &ActorContext::system("another"),
+        now_ms: 109,
+        space_id: &space(),
+        ontology: None,
+        vars: [("id".into(), json!(id))].into(),
+    };
+    assert!(CelEvaluator.eval_bool("work_lease_active(id, now_ms) && !work_lease_held_by(id, actor.id, now_ms) && !work_lease_active(id, 110) && !work_lease_active('missing', now_ms)", &ctx).await.unwrap());
+    assert!(
+        CelEvaluator
+            .eval_bool("work_lease_active(id, 'now')", &ctx)
+            .await
+            .is_err()
+    );
+}

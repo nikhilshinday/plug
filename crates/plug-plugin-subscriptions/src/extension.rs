@@ -30,6 +30,9 @@ impl PluginExtension for SubscriptionsPlugin {
     async fn http(&self, c: PluginRequestContext<'_>) -> Result<Value, ApiError> {
         let name = c.path.trim_matches('/');
         let post = c.method.as_str() == "POST";
+        if post && name == "bridge/poll" {
+            return self.bridge_poll(c).await;
+        }
         let mut p = if c.body.is_empty() {
             json!({})
         } else {
@@ -86,6 +89,9 @@ impl PluginExtension for SubscriptionsPlugin {
     async fn query(&self, c: PluginQueryContext<'_>) -> Result<Value, ApiError> {
         let now = SystemClock.now_ms();
         let p = c.params;
+        if c.name == "bridge" {
+            return Ok(json!({"protocol":1,"sinks": self.sinks.keys().collect::<Vec<_>>()}));
+        }
         if c.name == "test" {
             let view = c.kernel.authorized_snapshot(c.actor, c.space_id).await?;
             return test(&c, &view, now).await;

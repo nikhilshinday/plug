@@ -9,11 +9,15 @@ type State = SettingsState<Schema>;
 type Ready = Extract<State, { status: "ready" }>;
 
 function Form({ settings, theme }: { settings: Ready; theme: Theme }) {
-  const saved = { values: settings.values, revision: settings.revision, hours: String(settings.values.tokenTtlHours) };
+  const lists = [
+    ["allowedWorkspaces", "Workspace IDs"], ["allowedProviders", "Provider IDs"],
+    ["allowedModels", "Model IDs"], ["allowedRoles", "Agent roles"],
+  ] as const;
+  const saved = { allow: Object.fromEntries(lists.map(([key]) => [key, settings.values[key].join(", ")])), values: settings.values, revision: settings.revision, hours: String(settings.values.tokenTtlHours) };
   type Draft = typeof saved;
   const [edits, edit] = useState<Draft | null>(null);
-  const { values: draft, revision, hours } = edits ?? saved;
-  const setDraft = (values: typeof draft) => edit({ values, revision, hours });
+  const { values: draft, revision, hours, allow } = edits ?? saved;
+  const setDraft = (values: typeof draft) => edit({ values, revision, hours, allow });
   const [error, setError] = useState("");
   const { colors } = theme;
   function field(label: string, value: string, change: (next: string) => void, numeric = false) {
@@ -26,7 +30,9 @@ function Form({ settings, theme }: { settings: Ready; theme: Theme }) {
     </View>;
   }
   const save = async () => {
-    const parsed = settingsSchema.safeParse({ ...draft, tokenTtlHours: Number(hours) });
+    const permissions = Object.fromEntries(lists.map(([key]) =>
+      [key, allow[key].split(",").map(value => value.trim()).filter(Boolean)]));
+    const parsed = settingsSchema.safeParse({ ...draft, ...permissions, tokenTtlHours: Number(hours) });
     if (!parsed.success) {
       const issue = parsed.error.issues[0];
       setError([issue.path.join("."), issue.message].filter(Boolean).join(" · "));
@@ -37,19 +43,31 @@ function Form({ settings, theme }: { settings: Ready; theme: Theme }) {
   };
   return <View style={{ gap: 12 }}>
     <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
-      <Text style={{ color: colors.foreground }}>Enable provisioning</Text>
-      <Switch accessibilityLabel="Enable provisioning" value={draft.enabled}
+      <Text style={{ color: colors.foreground }}>Enable provisioning and host bridge</Text>
+      <Switch accessibilityLabel="Enable provisioning and host bridge" value={draft.enabled}
         onValueChange={enabled => setDraft({ ...draft, enabled })} />
     </View>
     {field("Plug server URL", draft.plugServerUrl, plugServerUrl => setDraft({ ...draft, plugServerUrl }))}
     {field("Space ID", draft.spaceId, spaceId => setDraft({ ...draft, spaceId }))}
     {field("Provisioner token file on daemon (0600)", draft.provisionerTokenFile,
       provisionerTokenFile => setDraft({ ...draft, provisionerTokenFile }))}
-    {field("Human sponsor node ULID", draft.defaultHumanSponsorNodeId,
+    {field("Human sponsor node ID", draft.defaultHumanSponsorNodeId,
       defaultHumanSponsorNodeId => setDraft({ ...draft, defaultHumanSponsorNodeId }))}
     <Text style={{ color: colors.foregroundMuted }}>Default agent role</Text>
     <Roles theme={theme} value={draft.defaultAgentRole} onChange={defaultAgentRole => setDraft({ ...draft, defaultAgentRole })} />
-    {field("Token lifetime in hours", hours, next => edit({ values: draft, revision, hours: next }), true)}
+    {field("Token lifetime in hours", hours, next => edit({ values: draft, revision, hours: next, allow }), true)}
+    <Text style={{ color: colors.foreground }}>Agent management</Text>
+    <Text style={{ color: colors.foregroundMuted }}>Allow only the IDs listed here, separated by commas. An empty list blocks all operations.</Text>
+    {field("Host key file on daemon (0600)", draft.hostTokenFile, hostTokenFile => setDraft({ ...draft, hostTokenFile }))}
+    {lists.map(([key, label]) => <View key={key}>{field(label, allow[key], value =>
+      edit({ values: draft, revision, hours, allow: { ...allow, [key]: value } }))}</View>)}
+    {(["allowSpawn", "allowStop", "allowArchive"] as const).map(key => {
+      const label = "Allow " + key.slice(5).toLowerCase();
+      return <View key={key} style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
+        <Text style={{ color: colors.foreground }}>{label}</Text>
+        <Switch accessibilityLabel={label} value={draft[key]} onValueChange={value => setDraft({ ...draft, [key]: value })} />
+      </View>;
+    })}
     {Boolean(error || settings.saveError) && <Text style={{ color: colors.statusDanger }}>{error || settings.saveError}</Text>}
     <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
       <Button label="Save" theme={theme} onPress={save} disabled={settings.saving} />

@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 impl Batch {
-    async fn still_routed(
+    pub(super) async fn still_routed(
         &self,
         r: &dyn StorageReader,
         a: &ActorContext,
@@ -100,7 +100,7 @@ impl Batch {
 }
 
 impl SubscriptionsPlugin {
-    fn same_sink(&self, a: &str, b: &str) -> bool {
+    pub(super) fn same_sink(&self, a: &str, b: &str) -> bool {
         a == b
             || self
                 .sinks
@@ -137,7 +137,7 @@ impl SubscriptionsPlugin {
             tokio::select! {_=stop.changed()=>return,_=self.wake.notified()=>{},_=tokio::time::sleep(Duration::from_secs(2))=>{}}
         }
     }
-    async fn checkpoint(
+    pub(super) async fn checkpoint(
         &self,
         k: &Kernel,
         s: &SpaceId,
@@ -490,6 +490,7 @@ impl SubscriptionsPlugin {
         };
         drop(r);
         let mut recipient = None;
+        let mut target = None;
         if let Some(a) = &actor
             && rule_active
             && b.expires > now
@@ -501,6 +502,12 @@ impl SubscriptionsPlugin {
                     .await?
             {
                 recipient = view.get_node(b.subscriber).await?;
+                if let Some(sink) = self.sinks.get(&b.sink) {
+                    target = sink
+                        .bridge_target(&view, b.subscriber)
+                        .await
+                        .map_err(|_| invalid("cannot resolve delivery target"))?;
+                }
             }
         }
         let key = format!("{}/{}", b.subscriber, b.request.subscription_id);
@@ -529,7 +536,11 @@ impl SubscriptionsPlugin {
                 at: now,
             });
             if budget.take(now, b.max_per_hour) {
-                "dispatching"
+                if target.is_some() {
+                    "bridge_pending"
+                } else {
+                    "dispatching"
+                }
             } else {
                 "rate_limited"
             }
@@ -539,6 +550,9 @@ impl SubscriptionsPlugin {
         } else {
             state.inbox_seq += 1;
             let batch = state.batches.get_mut(id).expect("loaded");
+            if status == "bridge_pending" {
+                batch.bridge = target.map(BridgeDelivery::new);
+            }
             batch.finalized = true;
             batch.inbox_seq = state.inbox_seq;
         }
@@ -713,6 +727,7 @@ fn enqueue<'a>(
         .map(|(id, _)| id.clone());
     let id = existing.unwrap_or_else(|| ulid::Ulid::new().to_string());
     let b = state.batches.entry(id.clone()).or_insert_with(|| Batch {
+        bridge: None,
         inbox_seq: 0,
         event_rev: Revision::ZERO,
         items: vec![],

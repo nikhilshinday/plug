@@ -2213,11 +2213,13 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "plug-capability-api",
+ "plug-kernel",
  "plug-model",
  "plug-net",
  "plug-plugin-api",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -2259,6 +2261,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "plug-plugin-schedules"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "chrono-tz",
+ "plug-capability-api",
+ "plug-kernel",
+ "plug-model",
+ "plug-net",
+ "plug-plugin-api",
+ "serde",
+ "serde_json",
+ "tokio",
+ "ulid",
+]
+
+[[package]]
 name = "plug-plugin-skills"
 version = "0.1.0"
 dependencies = [
@@ -2290,6 +2310,24 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
+ "ulid",
+]
+
+[[package]]
+name = "plug-plugin-work-dispatch"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "plug-capability-api",
+ "plug-kernel",
+ "plug-model",
+ "plug-net",
+ "plug-plugin-api",
+ "plug-std-cel",
+ "plug-std-work-lease",
+ "serde",
+ "serde_json",
  "tokio",
  "ulid",
 ]
@@ -2549,6 +2587,7 @@ dependencies = [
 name = "plugd"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum",
  "base64 0.22.1",
  "clap",
@@ -2560,8 +2599,10 @@ dependencies = [
  "plug-plugin-api",
  "plug-plugin-editorial-guard",
  "plug-plugin-paseo",
+ "plug-plugin-schedules",
  "plug-plugin-skills",
  "plug-plugin-subscriptions",
+ "plug-plugin-work-dispatch",
  "plug-std",
  "plug-store-postgres",
  "plug-store-sqlite",

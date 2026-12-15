@@ -335,11 +335,24 @@ impl Server {
                 {
                     return Err(denied());
                 }
-                Ok(json!(
-                    kernel
-                        .invoke_plugin_command(actor, space, cmd, key, dry)
-                        .await?
-                ))
+                let extension = self.catalog.extensions.get(cmd.plugin_id.as_str());
+                let commit = kernel
+                    .invoke_plugin_command(actor, space, cmd, key, dry)
+                    .await?;
+                let mut result = json!(&commit);
+                if !dry && let Some(ext) = extension {
+                    let fields = ext.command_fields(
+                        params["name"].as_str().unwrap_or_default(),
+                        &params["params"],
+                        &commit,
+                    );
+                    if let Some(object) = result.as_object_mut() {
+                        for (key, value) in fields {
+                            object.entry(key).or_insert(value);
+                        }
+                    }
+                }
+                Ok(result)
             }
             "history.query" => {
                 let query = serde_json::from_value(params.clone())

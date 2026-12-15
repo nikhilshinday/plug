@@ -2,11 +2,16 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { defineAgentTool, type PluginHandlerContext, type PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { brokerSettings, nodeId, type Role } from "./shared/settings";
+import { brokerSettings, nodeId, ulid, type Role } from "./shared/settings";
 import { plugAuth } from "./shared/rpc";
+import { Bridge } from "./server/bridge";
+import { LocalPaseo } from "./server/localPaseo";
+import { LifecycleBridge, spawnInput } from "./server/lifecycle";
+import { hash } from "./server/state";
 import { PlugBroker } from "./server/plugBroker";
 
 type Paseo = PluginHandlerContext["paseo"];
+const hostOf = (paseo: Paseo) => async () => (await paseo.hosts.list()).self.serverId;
 // The 0.18.2 open payload carries the reserved parent label. After hooks expose parentAgentId directly.
 const parentLabel = "paseo.parent-agent-id";
 
@@ -16,16 +21,19 @@ async function projectFor(paseo: Paseo, workspaceId?: string | null) {
   const workspace = await ref.refresh();
   const mapped = workspace?.metadata?.["plug.projectId"];
   if (mapped != null) return nodeId.parse(mapped);
-  return nodeId.safeParse(workspace?.projectId).data ?? null;
+  return ulid.safeParse(workspace?.projectId).data ?? null;
 }
 
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(brokerSettings);
-  const broker = new PlugBroker(join(process.env.PASEO_HOME || join(homedir(), ".paseo"), "plug-auth"), async () => {
+  const home = process.env.PASEO_HOME || join(homedir(), ".paseo");
+  const runtime = new LocalPaseo(home);
+  const readSettings = async () => {
     const state = await settings.read();
     if (state.status !== "ready") throw new Error("Plug broker settings are invalid.");
     return state.values;
-  });
+  };
+  const broker = new PlugBroker(join(home, "plug-auth"), readSettings, () => runtime.hostId());
 
   const statusTool = defineAgentTool({
     name: "plug_identity", title: "Plug identity",
@@ -39,11 +47,19 @@ export default function contribute(server: PluginServerContext) {
   server.addHook("agent.open.before", async ({ request }, { paseo, signal }) => {
     if (request.purpose === "history") return;
     const id = request.agentId;
-    const principal = await broker.provisionAgentPrincipal({
+    const label = request.reason === "create" && request.labels["plug.spawn"];
+    const launch = label ? runtime.takeLaunch(label, id) : undefined;
+    if (launch && (await hostOf(paseo)() !== launch.host || request.provider !== launch.spec.runtime_provider ||
+        request.workspaceId !== launch.spec.workspace_id || hash(JSON.stringify(await readSettings())) !== launch.settingsDigest)) {
+      throw new Error("Plug launch no longer matches the local host.");
+    }
+    const principal = launch ? await broker.provisionAgentPrincipal({ ...spawnInput(launch), paseoAgentId: id }, {
+      pending: launch, resolveHost: hostOf(paseo), signal,
+    }) : await broker.provisionAgentPrincipal({
       paseoAgentId: id, name: request.title || id, provider: request.provider,
       parentPaseoAgentId: request.labels[parentLabel],
     }, {
-      automatic: true, signal,
+      resolveHost: hostOf(paseo), automatic: true, signal,
       resolve: async () => ({
         projectId: await projectFor(paseo, request.workspaceId),
         model: request.reason === "create" ? undefined : (await paseo.agents.ref(id).refresh())?.agent.model ?? undefined,
@@ -64,22 +80,23 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.addHook("agent.create.after", async ({ agent }, { paseo }) => {
+    if (runtime.isLaunching(agent.id)) return;
     // The saved snapshot supplies the model after the initial launch. A late
     // creation notification may enrich an existing key, never resurrect a revoked one.
     await broker.provisionAgentPrincipal({
       paseoAgentId: agent.id, name: agent.title || agent.id, provider: agent.provider,
       parentPaseoAgentId: agent.parentAgentId,
     }, {
-      automatic: true, existingOnly: true,
+      resolveHost: hostOf(paseo), automatic: true, existingOnly: true,
       resolve: async () => ({ model: (await paseo.agents.ref(agent.id).refresh())?.agent.model ?? undefined }),
     });
   });
-  server.addHook("agent.close.after", async ({ agent }) => { await broker.revokeAgentPrincipal(agent.id); });
-  server.addHook("agent.archive.after", async ({ agent }) => { await broker.revokeAgentPrincipal(agent.id); });
+  server.addHook("agent.close.after", async ({ agent }, { paseo }) => { await broker.revokeAgentPrincipal(agent.id, hostOf(paseo)); });
+  server.addHook("agent.archive.after", async ({ agent }, { paseo }) => { await broker.revokeAgentPrincipal(agent.id, hostOf(paseo)); });
 
   async function manual(id: string, paseo: Paseo, role?: Role, force = false) {
     const result = await broker.provisionAgentPrincipal({ paseoAgentId: id, name: id, role }, {
-      force,
+      force, resolveHost: hostOf(paseo),
       resolve: async () => {
         const snapshot = (await paseo.agents.ref(id).refresh())?.agent;
         if (!snapshot || snapshot.archivedAt) throw new Error("Select an existing, unarchived Paseo agent.");
@@ -96,6 +113,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(plugAuth.getStatus, ({ paseoAgentId }) => broker.getStatus(paseoAgentId));
   server.handle(plugAuth.provisionAgent, ({ paseoAgentId, force }, { paseo }) => manual(paseoAgentId, paseo, undefined, force));
   server.handle(plugAuth.setAgentRole, ({ paseoAgentId, role }, { paseo }) => manual(paseoAgentId, paseo, role));
-  server.handle(plugAuth.revokeAgent, ({ paseoAgentId }) => broker.revokeAgentPrincipal(paseoAgentId));
-  return () => broker.drain();
+  server.handle(plugAuth.revokeAgent, ({ paseoAgentId }, { paseo }) => broker.revokeAgentPrincipal(paseoAgentId, hostOf(paseo)));
+  const stop = new Bridge(broker.store, readSettings, runtime, new LifecycleBridge(runtime, broker, readSettings)).start();
+  return async () => { await stop(); await broker.drain(); };
 }

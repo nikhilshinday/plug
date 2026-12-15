@@ -1,4 +1,7 @@
 mod common;
+mod multi_host;
+mod schedules;
+mod work_dispatch;
 
 use axum::{Json, Router, extract::State, routing::post};
 use common::launch;
@@ -101,7 +104,25 @@ impl Fixture {
             .json(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
     }
     async fn rpc(&self, method: &str, params: Value) -> Value {
-        success(self.request(method, params)).await
+        for _ in 0..8 {
+            let envelope: Value = self
+                .request(method, params.clone())
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if envelope["error"]["data"]["code"] == "write_conflict" {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                continue;
+            }
+            assert_eq!(envelope.get("error"), None, "{envelope}");
+            return envelope["result"].clone();
+        }
+        panic!("rpc {method} stayed conflicted");
     }
     fn command(&self, plugin_id: &str, name: &str, params: Value) -> reqwest::RequestBuilder {
         self.request(
@@ -181,7 +202,13 @@ async fn buildbetter_agents_can_discuss_work_with_editorial_guard_registered() {
         .unwrap();
     assert_eq!(
         plugins["plugins"],
-        json!(["editorial.guard", "plug.agents", "plug.skills"])
+        json!([
+            "editorial.guard",
+            "plug.agents",
+            "plug.schedules",
+            "plug.skills",
+            "plug.work_dispatch"
+        ])
     );
 
     fn link(from: &Value, kind: &str, to: &Value) -> Value {
@@ -402,7 +429,7 @@ async fn two_stage_decision_gate_feedback_llm_explain_and_guide() {
         .unwrap();
     assert_eq!(
         plugins,
-        json!({"plugins":["editorial.guard","plug.agents","plug.skills","plug.subscriptions"]})
+        json!({"plugins":["editorial.guard","plug.agents","plug.schedules","plug.skills","plug.subscriptions","plug.work_dispatch"]})
     );
     let fragments = f
         .rpc(

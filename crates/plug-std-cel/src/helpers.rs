@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::evaluator::from_json;
 use crate::{node_value, violation};
 
-pub(crate) const HELPERS: [&str; 12] = [
+pub(crate) const HELPERS: [&str; 13] = [
     "has_edge",
     "edge_exists",
     "edge_count",
@@ -23,6 +23,7 @@ pub(crate) const HELPERS: [&str; 12] = [
     "obligation_satisfied",
     "obligation_response",
     "work_lease_held_by",
+    "work_lease_active",
 ];
 const MAX_DEPTH: i64 = 16;
 const MAX_VISITED: usize = 5_000;
@@ -203,6 +204,12 @@ async fn evaluate(
             )
             .await?
             .into()),
+        ("work_lease_active", [Str(node), Int(now)]) => {
+            Ok(plug_std_work_lease::get_lease(reader, node.parse()?, *now)
+                .await?
+                .is_some()
+                .into())
+        }
         ("work_lease_held_by", [Str(node), Str(actor), Int(now)]) => {
             let lease = plug_std_work_lease::get_lease(reader, node.parse()?, *now).await?;
             Ok(lease

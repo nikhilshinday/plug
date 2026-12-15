@@ -57,7 +57,7 @@ export function PrincipalPicker({
           className={cn("min-w-0 justify-start font-normal", className)}
         >
           {selected && selected.avatar !== false && (selected.id || selected.node) && portrait(selected)}
-          <span className="truncate">{selectedLabel}</span>
+          <span className="truncate">{selectedLabel ?? label}</span>
           {accessory}
           <ChevronDown className="ml-auto shrink-0 text-muted-foreground" />
         </Button>

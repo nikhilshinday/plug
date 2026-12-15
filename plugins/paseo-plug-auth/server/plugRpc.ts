@@ -52,6 +52,11 @@ export class PlugRpc {
     return parsed.data;
   }
 
+  async requireBridge() {
+    await this.call("plugin.query", { plugin_id: "plug.subscriptions", name: "bridge", params: {} },
+      z.object({ protocol: z.literal(1), sinks: z.array(z.string()).refine(ids => ids.includes("agent")) }));
+  }
+
   getNode(id: string) { return this.call("node.get", { node_id: id }, node); }
 
   async findAgent(id: string) {

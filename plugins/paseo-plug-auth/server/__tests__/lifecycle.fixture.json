@@ -1,0 +1,31 @@
+{
+  "plug.agents": {
+    "bindings": [
+      {
+        "node_types": [
+          "agent"
+        ],
+        "provider": "paseo",
+        "id_field": "paseo_agent_id"
+      }
+    ],
+    "directory_when": "has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && (p.type == \"human\" && p.fields.role == \"admin\" || p.type == \"agent\" && p.fields.role == \"coordinator\"))",
+    "spawn_when": "has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.type == \"human\" && p.fields.active && p.fields.role == \"admin\")",
+    "manage_when": "has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.type == \"human\" && p.fields.active && p.fields.role == \"admin\")",
+    "project_edge": "assigned_to"
+  },
+  "std.cel": {
+    "policies": [
+      {
+        "id": "agent_lifecycle",
+        "effect": "permit",
+        "when": "action == \"plugin_command\" && command.plugin_id == \"plug.agents\" && command.name in [\"agent.spawn\", \"agent.stop\", \"agent.archive\"] && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.type == \"human\" && p.fields.active && p.fields.role == \"admin\")"
+      },
+      {
+        "id": "agent_lifecycle_checkpoint",
+        "effect": "permit",
+        "when": "actor.authentication_plugin == \"kernel.system\" && actor.id == \"system:plug-agents\" && ((action == \"plugin_command\" && command.plugin_id == \"plug.agents\" && command.name == \"checkpoint\") || (action == \"patch_node\" && node != null && node.type == \"agent\" && changed_fields.all(f, f in [\"paseo_agent_id\", \"active\"])))"
+      }
+    ]
+  }
+}

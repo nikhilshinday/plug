@@ -1,26 +1,40 @@
 import { Avatar } from "../components/Avatar";
 import { PrincipalPicker } from "../components/PrincipalPicker";
 import { useEffect, useRef, useState } from "react";
-import { PlugError, type PlugClient } from "../api/plugClient";
+import { Plus, RefreshCw, Search } from "lucide-react";
+import { PlugError, randomId, type PlugClient } from "../api/plugClient";
 import type { Fields, GraphNode } from "../api/types";
+import { Button } from "../components/ui/button";
 import { Badge } from "../components/ui/badge";
-import { NativeSelect } from "../components/ui/input";
-import { humanize, nameOf, projectManager } from "../model";
+import { Input, NativeSelect } from "../components/ui/input";
+import { Textarea } from "../components/ui/textarea";
+import {
+  Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger,
+} from "../components/ui/dialog";
+import { field, humanize, nameOf, projectManager } from "../model";
 import { useWork } from "../workspace";
 
 export interface AgentProvider {
   id: string;
   display_name: string;
+  bridge_only?: boolean;
 }
 interface Presence {
+  host_id?: string;
   principal_id: string;
   presence: string;
   provider: string | null;
 }
-interface DirectoryAgent {
+export interface DirectoryAgent {
+  runtime_agent_id?: string;
+  host_id?: string;
   principal_id: string | null;
   provider: string;
 }
+export function providerFor(providers: AgentProvider[], row?: DirectoryAgent | Presence) {
+  return providers.find(p => p.id === row?.provider && (!p.bridge_only || !!row.host_id));
+}
+
 export interface DeliveryReceipt {
   delivery_id: string;
   subscriber_id: string;
@@ -55,7 +69,7 @@ function useRefreshingQuery<T>(key: string | undefined, read: () => Promise<T>, 
   const latest = useRef(read);
   latest.current = read;
   const refresh = useRef<() => void>(undefined);
-  const [result, setResult] = useState<{ client: PlugClient; key: string; data?: T; error?: string }>();
+  const [result, setResult] = useState<{ client: PlugClient; key: string; updatedAt?: number; data?: T; error?: string }>();
   useEffect(() => {
     if (key === undefined) {
       setResult(undefined);
@@ -77,7 +91,7 @@ function useRefreshingQuery<T>(key: string | undefined, read: () => Promise<T>, 
       pending = false;
       try {
         const data = await latest.current();
-        if (active) setResult({ client, key: scope, data });
+        if (active) setResult({ client, key: scope, data, updatedAt: Date.now() });
       } catch (error) {
         if (active) setResult({ client, key: scope, error: error instanceof Error ? error.message : String(error) });
       } finally {
@@ -98,10 +112,10 @@ function useRefreshingQuery<T>(key: string | undefined, read: () => Promise<T>, 
   return key !== undefined && result?.client === client && result.key === key ? result : undefined;
 }
 
-export function usePluginQuery<T>(plugin: string, name: string, params: Fields = {}, enabled = true, refreshKey = 0) {
+export function usePluginQuery<T>(plugin: string, name: string, params: Fields = {}, enabled = true, refreshKey = 0, pollMs = 30000) {
   const { client, plugins } = useWork();
   const key = enabled && plugins.includes(plugin) ? JSON.stringify([plugin, name, params]) : undefined;
-  return useRefreshingQuery(key, () => pluginQuery<T>(client, plugin, name, params), refreshKey, 30000);
+  return useRefreshingQuery(key, () => pluginQuery<T>(client, plugin, name, params), refreshKey, pollMs);
 }
 
 export function useAgentProviders(enabled = true) {
@@ -126,7 +140,7 @@ export function ChannelContractBar({
   presence?: string;
 }) {
   return (
-    <div className="grid gap-1 text-xs text-muted-foreground" role="status">
+    <div className="grid gap-1 break-words text-xs text-muted-foreground" role="status">
       <p>
         {agent && provider
           ? `Replies appear here in Plug · Wakes ${agent} via ${provider}`
@@ -139,79 +153,154 @@ export function ChannelContractBar({
   );
 }
 
+// Only the picker uses the binding. Thread commands still address graph principals.
+function routeKey(row: DirectoryAgent) {
+  return JSON.stringify([row.principal_id, row.provider, row.host_id, row.runtime_agent_id]);
+}
+
 export function useDiscussionChannel(target: GraphNode, managerChat: boolean, mentions: string[] = []) {
-  const { graph, plugins } = useWork();
+  const { client, graph, plugins, refresh: refreshGraph } = useWork();
   const enabled = plugins.includes("plug.subscriptions") && plugins.includes("plug.agents");
-  const discovery = usePluginQuery<{ providers: AgentProvider[] }>("plug.agents", "providers", {}, enabled);
+  const [refresh, setRefresh] = useState(0);
+  const discovery = usePluginQuery<{ providers: AgentProvider[] }>("plug.agents", "providers", {}, enabled, refresh);
   const providers = discovery?.data?.providers ?? [];
   const directory = usePluginQuery<{ agents: DirectoryAgent[] }>(
     "plug.agents",
     "directory",
     {},
     enabled && providers.length > 0,
+    refresh,
   );
   const manager = managerChat ? projectManager(graph, target)?.agent : undefined;
   const [selection, setSelection] = useState({ target: target.id, value: "" });
   const value = selection.target === target.id ? selection.value : "";
-  const agents = (directory?.data?.agents ?? []).flatMap((row) => {
+  function choose(next: string) {
+    if (next === value) setRefresh(n => n + 1);
+    setSelection({ target: target.id, value: next });
+  }
+  const directoryRows = directory?.data?.agents ?? [];
+  const agents = directoryRows.flatMap((row) => {
     const node = row.principal_id && graph.byId.get(row.principal_id);
-    return node && node.fields.active !== false && providers.some((p) => p.id === row.provider) ? [node] : [];
+    return node && node.fields.active !== false && providerFor(providers, row)
+      ? [{ id: routeKey(row), node, row }]
+      : [];
   });
+  const hosts = new Map(agents.map(({ node, row }) => [node.id, row.host_id]));
+  const labelOf = (node: GraphNode, host?: string) => (host ? nameOf(node) + " · " + host : nameOf(node));
+  const displayName = (node: GraphNode) => labelOf(node, hosts.get(node.id));
   const defaultRecipient = mentions.length ? graph.byId.get(mentions[0]) : manager;
-  const selected = value === "" ? defaultRecipient : agents.find((n) => n.id === value);
+  const explicit = value !== "" && value !== "plug-only";
+  const choice = agents.find(agent => agent.id === value);
+  const selected = value === "" ? defaultRecipient : choice?.node;
   const lookup = usePluginQuery<{ presence: Presence[] }>(
     "plug.agents",
     "presence",
     { principal_ids: selected ? [selected.id] : [] },
     enabled && !!selected && providers.length > 0,
+    refresh,
   );
-  const presence = lookup?.data?.presence[0];
-  const provider = providers.find((p) => p.id === presence?.provider);
+  const presence = lookup?.data?.presence.find(row =>
+    row.principal_id === selected?.id &&
+    (!choice || (row.provider === choice.row.provider && row.host_id === choice.row.host_id))
+  );
+  const provider = providerFor(providers, presence);
+  const via = presence?.host_id && provider ? provider.display_name + " on " + presence.host_id : provider?.display_name;
   const recipient = selected && provider ? nameOf(selected) : undefined;
-  const staleSelection = !!value && value !== "plug-only" && !selected;
-  // A disappeared binding must never silently retarget an explicit message.
-  const addressed = [...new Set([...(value && value !== "plug-only" ? [value] : []), ...mentions])];
-  const to = value === "plug-only" || staleSelection ? [] : addressed.length ? addressed : undefined;
-  const addressedNames = to?.map(id => graph.byId.has(id) ? nameOf(graph.byId.get(id)) : id).join(", ");
+  const blocked = explicit && (!choice || (!!lookup && !presence));
+  const addressed = [...new Set([...(choice ? [choice.node.id] : []), ...mentions])];
+  const to = value === "plug-only" ? [] : addressed.length ? addressed : undefined;
+
+  // The binding can move, deactivate, or lose its provider between refreshes.
+  // Discard a late check if the user changed recipients or navigated away.
+  const pending = useRef<symbol>(undefined);
+  useEffect(() => () => { pending.current = undefined; }, [client, target.id, value, blocked]);
+  async function confirmRecipient() {
+    if (!choice) return false;
+    const request = Symbol();
+    pending.current = request;
+    const [current, liveProviders, livePresence, liveNode] = await Promise.all([
+      pluginQuery<{ agents: DirectoryAgent[] }>(client, "plug.agents", "directory"),
+      pluginQuery<{ providers: AgentProvider[] }>(client, "plug.agents", "providers"),
+      pluginQuery<{ presence: Presence[] }>(client, "plug.agents", "presence", { principal_ids: [choice.node.id] }),
+      client.rpc("node.get", { node_id: choice.node.id }),
+    ]).catch(() => []);
+    if (pending.current !== request) return false;
+    const matched = current?.agents?.find(row => routeKey(row) === value);
+    const activeNode =
+      liveNode?.id === choice.node.id &&
+      (liveNode.space_id === undefined || liveNode.space_id === client.space) &&
+      liveNode.fields.active !== false;
+    const validProvider = !!matched && !!liveProviders?.providers && !!providerFor(liveProviders.providers, matched);
+    const matchingPresence = !!livePresence?.presence?.some(row =>
+      row.principal_id === choice.node.id &&
+      row.provider === choice.row.provider &&
+      row.host_id === choice.row.host_id,
+    );
+    if (matched && activeNode && validProvider && matchingPresence) return true;
+    choose("unavailable");
+    setRefresh(n => n + 1);
+    refreshGraph?.();
+    return false;
+  }
+  const addressedNames = to?.map(id => {
+    const node = graph.byId.get(id);
+    return node ? displayName(node) : id;
+  }).join(", ");
   const checking = enabled && (!discovery || (selected && providers.length > 0 && !lookup));
   const uncertain = discovery?.error || lookup?.error;
-  const panel = (managerChat || enabled || mentions.length > 0) && (
+  const showPicker = enabled && providers.length > 0;
+  const panel = (managerChat || enabled || mentions.length > 0 || blocked) && (
     <div className="grid min-w-0 grid-cols-1 gap-1.5">
-      {enabled && providers.length > 0 && (
+      {showPicker && (
         <div className="flex items-center gap-1.5">
-          <PrincipalPicker accessory={provider && selected ? <AgentPresenceDot presence={presence?.presence} /> : undefined} label="Message target" className="shrink text-xs" value={staleSelection ? "plug-only" : value}
-            onChange={id => setSelection({ target: target.id, value: id })} options={[
+          <PrincipalPicker accessory={provider && selected ? <AgentPresenceDot presence={presence?.presence} /> : undefined} label="Message target" className="shrink text-xs" value={value}
+            onChange={choose} options={[
               { id: "", name: defaultRecipient ? nameOf(defaultRecipient) : "Default route", node: defaultRecipient, avatar: !!defaultRecipient,
-                label: "To: " + (defaultRecipient ? nameOf(defaultRecipient) : "Default route") + (!value && presence ? " (" + presenceLabel(presence.presence) + ")" : "") },
+                label: "To: " + (defaultRecipient ? labelOf(defaultRecipient, presence?.host_id ?? hosts.get(defaultRecipient.id)) : "Default route") + (!value && presence ? " (" + presenceLabel(presence.presence) + ")" : "") },
               { id: "plug-only", name: "Plug discussion only", avatar: false },
-              ...agents.map(n => ({ id: n.id, name: nameOf(n), node: n, label: "To: " + nameOf(n) + (value === n.id && presence ? " (" + presenceLabel(presence.presence) + ")" : "") })),
+              ...agents.map(({ id, node, row }) => ({ id, name: nameOf(node), node, label: "To: " + labelOf(node, row.host_id) + (value === id && presence ? " (" + presenceLabel(presence.presence) + ")" : "") })),
             ]} />
         </div>
       )}
-      {mentions.length > 0 && to?.length ? (
+      {blocked ? (
+        <div className="grid justify-items-start gap-1">
+          <p role="alert" className="text-xs text-destructive">
+            Confirm the recipient before sending. The selected agent changed or is unavailable.
+          </p>
+          {!showPicker && (
+            <Button variant="outline" size="sm" onClick={() => choose("plug-only")}>Use Plug discussion only</Button>
+          )}
+        </div>
+      ) : presence?.host_id && presence.presence === "offline" && recipient && (!to || to.length === 1) ? (
+        <p role="status" className="break-words text-xs text-muted-foreground">
+          {recipient} is offline on {presence.host_id}. Plug will keep your message here.
+        </p>
+      ) : mentions.length > 0 && to?.length ? (
         <p role="status" className="text-xs text-muted-foreground">
           {to.length === 1 && recipient && provider
-            ? `Wakes ${recipient} via ${provider.display_name} · Replies appear here`
+            ? `Wakes ${recipient} via ${via} · Replies appear here`
             : `Addressed to ${addressedNames} · ${enabled ? "Space rules determine delivery" : "Saved in Plug"}`}
         </p>
       ) : checking ? (
         <p className="text-xs text-muted-foreground">Checking agent availability…</p>
       ) : uncertain ? (
         <p className="text-xs text-muted-foreground">Agent availability is unknown. Replies appear here in Plug.</p>
-      ) : !managerChat && enabled && providers.length > 0 && value !== "plug-only" && !staleSelection ? (
+      ) : !managerChat && enabled && providers.length > 0 && value !== "plug-only" ? (
         <p className="text-xs text-muted-foreground">Replies appear here in Plug · Space rules determine delivery</p>
       ) : (
-        <ChannelContractBar agent={recipient} provider={provider?.display_name} presence={presence?.presence} />
+        <ChannelContractBar agent={recipient} provider={via} presence={presence?.presence} />
       )}
     </div>
   );
-  return { to, recipient, panel };
+  return { to, recipient, panel, blocked, confirmRecipient: choice ? confirmRecipient : undefined };
 }
 
 export function deliveryLabel(receipt: DeliveryReceipt, now = Date.now()) {
   if (receipt.status === "responded" || receipt.responded_rev != null) return "Replied";
   if (receipt.status === "acked") return "Read";
   if (["failed", "suppressed", "unroutable"].includes(receipt.status)) return "Not delivered";
+  if (receipt.reason === "bridge_pending") return "Waiting for host";
+  if (receipt.reason === "bridge_indeterminate") return "Delivery unconfirmed";
   return now - receipt.at > 120000 ? "Waiting >2m" : "Queued";
 }
 
@@ -230,7 +319,7 @@ export function MessageDeliveryStrip({ receipts }: { receipts: DeliveryReceipt[]
           >
             <Badge
               size="sm"
-              tone={label === "Not delivered" || label === "Waiting >2m" ? "warning" : "neutral"}
+              tone={["Not delivered", "Waiting >2m", "Delivery unconfirmed"].includes(label) ? "warning" : "neutral"}
               title={row.reason}
             >
               {label}
@@ -265,4 +354,355 @@ export function useThreadDeliveries(threadIds: string[]) {
     15000,
   );
   return result?.data ?? [];
+}
+
+interface Host {
+  host_id: string;
+  provider: string;
+  display_name: string;
+  received_at_ms: number;
+  expires_at_ms: number;
+  workspaces: { id: string; title: string }[];
+  providers: { id: string; models: { id: string; thinking_options: string[]; features: string[] }[] }[];
+  allowed_roles: string[];
+  supports_spawn: boolean;
+  supports_stop: boolean;
+  supports_archive: boolean;
+}
+interface HostList {
+  hosts: Host[];
+  server_time_ms?: number;
+  can_spawn: boolean;
+  can_manage: boolean;
+  project_edge?: string;
+}
+type Operation = "spawn" | "stop" | "archive";
+interface AgentRow extends DirectoryAgent {
+  name?: string;
+  role?: string;
+  model?: string;
+  runtime_provider?: string;
+  presence?: string;
+  active?: boolean;
+  management?: { stop: boolean; archive: boolean };
+  lifecycle?: {
+    command_id: string;
+    kind: Operation;
+    status: "pending" | "claimed" | "succeeded" | "failed";
+    result?: { error?: string };
+  };
+}
+
+function useAgentCommand(kind: Operation, done: (message: string) => void) {
+  const { client, refresh } = useWork();
+  const [open, setOpen] = useState(false);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const sending = useRef(false);
+  const retry = useRef<{ payload: string; key: string }>(undefined);
+  function toggle(next: boolean) {
+    if (sending.current) return;
+    setError("");
+    setOpen(next);
+  }
+  const send = async (params: object, name: string) => {
+    if (sending.current) return;
+    sending.current = true;
+    setBusy(true);
+    setError("");
+    const payload = JSON.stringify(params);
+    // Reuse the idempotency key when retrying an uncertain response.
+    if (retry.current?.payload !== payload) retry.current = { payload, key: randomId() };
+    try {
+      const result = await client.command("plug.agents", "agent." + kind, params, undefined, retry.current.key);
+      if (!("command_id" in result)) throw new Error("No receipt received. Check the directory before retrying.");
+      retry.current = undefined;
+      setOpen(false);
+      done(humanize(kind) + " requested for " + name + ".");
+      refresh?.();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Unable to confirm the command. Check the directory.");
+      if (e instanceof PlugError) client.extensionChanges.dispatchEvent(new Event("change"));
+    } finally {
+      sending.current = false;
+      setBusy(false);
+    }
+  };
+  return { open, toggle, send, busy, error };
+}
+
+function SpawnDialog({ hosts, reason, projectEdge, done }: {
+  hosts: Host[]; reason?: string; projectEdge?: string; done: (message: string) => void;
+}) {
+  const action = useAgentCommand("spawn", done);
+  const { graph } = useWork();
+  const [hostId, setHost] = useState("");
+  const [workspace, setWorkspace] = useState("");
+  const [provider, setProvider] = useState("");
+  const [model, setModel] = useState("");
+  const [thinking, setThinking] = useState("");
+  const [role, setRole] = useState("");
+  const [name, setName] = useState("");
+  const [prompt, setPrompt] = useState("");
+  const [project, setProject] = useState("");
+  const selected = hosts.find(h => h.host_id === hostId);
+  const models = selected?.providers.find(p => p.id === provider)?.models ?? [];
+  const selectedModel = models.find(m => m.id === model);
+  const options = selectedModel?.thinking_options ?? [];
+  const projects = projectEdge ? graph.nodes.filter(n => n.node_type === "project" && n.fields.archived !== true) : [];
+  const valid = !reason && selected && selected.workspaces.some(w => w.id === workspace) && selectedModel &&
+    (!thinking || options.includes(thinking)) && selected.allowed_roles.includes(role) && name.trim() && prompt.trim() &&
+    (!project || projects.some(p => p.id === project));
+
+  function chooseHost(next: string) {
+    setHost(next);
+    setWorkspace("");
+    setProvider("");
+    setModel("");
+    setThinking("");
+    setRole("");
+  }
+  function open(next: boolean) {
+    if (next) {
+      chooseHost(hosts.length === 1 ? hosts[0].host_id : "");
+      setName("");
+      setPrompt("");
+      setProject("");
+    }
+    action.toggle(next);
+  }
+  return <Dialog open={action.open} onOpenChange={open}>
+    <DialogTrigger asChild>
+      <Button disabled={!!reason} size="touch"><Plus />Spawn Agent</Button>
+    </DialogTrigger>
+    <DialogContent className="max-w-xl" hideClose={action.busy}>
+      <DialogHeader>
+        <DialogTitle>Spawn Agent</DialogTitle>
+        <DialogDescription>The selected host will create the agent and run the initial prompt in this workspace.</DialogDescription>
+      </DialogHeader>
+      <DialogBody>
+        <form id="spawn-agent" onSubmit={event => {
+          event.preventDefault();
+          if (valid) void action.send({
+            host_id: hostId, spec: {
+              workspace_id: workspace, runtime_provider: provider, model, thinking_option_id: thinking || null,
+              role, name: name.trim(), initial_prompt: prompt, project_id: project || null,
+            },
+          }, name.trim());
+        }}>
+          <fieldset disabled={action.busy} className="grid min-w-0 grid-cols-1 gap-3 text-sm font-medium sm:grid-cols-2 [&_label]:grid [&_label]:min-w-0 [&_label]:gap-1">
+            <label>Host
+              <NativeSelect value={selected?.host_id ?? ""} onChange={e => chooseHost(e.target.value)}>
+                <option value="">Choose host</option>
+                {hosts.map(h => <option key={h.host_id} value={h.host_id}>{hostLabel(h)}</option>)}
+              </NativeSelect>
+            </label>
+            <label>Workspace
+              <NativeSelect disabled={!selected} value={workspace} onChange={e => setWorkspace(e.target.value)}>
+                <option value="">Choose workspace</option>
+                {selected?.workspaces.map(w => <option key={w.id} value={w.id}>{w.title || w.id}</option>)}
+              </NativeSelect>
+            </label>
+            <label>Provider
+              <NativeSelect disabled={!selected} value={provider} onChange={e => {
+                setProvider(e.target.value); setModel(""); setThinking("");
+              }}>
+                <option value="">Choose provider</option>
+                {selected?.providers.map(p => <option key={p.id}>{p.id}</option>)}
+              </NativeSelect>
+            </label>
+            <label>Model
+              <NativeSelect disabled={!models.length} value={model} onChange={e => { setModel(e.target.value); setThinking(""); }}>
+                <option value="">Choose model</option>
+                {models.map(m => <option key={m.id}>{m.id}</option>)}
+              </NativeSelect>
+            </label>
+            <label>Thinking
+              <NativeSelect disabled={!options.length} value={thinking} onChange={e => setThinking(e.target.value)}>
+                <option value="">Model default</option>
+                {options.map(id => <option key={id}>{id}</option>)}
+              </NativeSelect>
+            </label>
+            <label>Role
+              <NativeSelect value={role} disabled={!selected} onChange={e => setRole(e.target.value)}>
+                <option value="">Choose role</option>
+                {selected?.allowed_roles.map(id => <option key={id} value={id}>{humanize(id)}</option>)}
+              </NativeSelect>
+            </label>
+            <label className="sm:col-span-2">Name
+              <Input required maxLength={256} value={name} onChange={e => setName(e.target.value)} />
+            </label>
+            <label className="sm:col-span-2">Initial prompt
+              <Textarea required rows={4} maxLength={65536} value={prompt} onChange={e => setPrompt(e.target.value)} />
+            </label>
+            {projectEdge && <label className="sm:col-span-2">Project (optional)
+              <NativeSelect value={project} onChange={e => setProject(e.target.value)}>
+                <option value="">No project assignment</option>
+                {projects.map(p => <option key={p.id} value={p.id}>{nameOf(p)}</option>)}
+              </NativeSelect>
+            </label>}
+          </fieldset>
+          {selected && <p className="mt-3 text-xs text-muted-foreground [overflow-wrap:anywhere]">
+            {hostLabel(selected)} · {workspace || "Choose a workspace"}{model && " · " + model}
+            {" · Last seen "}<time dateTime={new Date(selected.received_at_ms).toISOString()}>
+              {new Date(selected.received_at_ms).toLocaleTimeString()}
+            </time>
+          </p>}
+          {(reason || (hostId && !selected)) && <p role="alert">{reason || "Selected host is unavailable. Choose another host."}</p>}
+          {action.error && <p role="alert" className="mt-2 text-sm text-destructive">{action.error}</p>}
+        </form>
+      </DialogBody>
+      <DialogFooter>
+        <Button disabled={action.busy} variant="outline" onClick={() => open(false)}>Cancel</Button>
+        <Button type="submit" form="spawn-agent" disabled={!valid || action.busy}>{action.busy ? "Requesting…" : "Spawn Agent"}</Button>
+      </DialogFooter>
+    </DialogContent>
+  </Dialog>;
+}
+
+function ManageDialog({ kind, row, name, disabled, done }: {
+  kind: "stop" | "archive"; row: AgentRow; name: string; disabled: boolean; done: (message: string) => void;
+}) {
+  const action = useAgentCommand(kind, done);
+  const label = humanize(kind);
+  return <Dialog open={action.open} onOpenChange={action.toggle}>
+    <DialogTrigger asChild>
+      <Button className="max-desk:min-h-11" variant={kind === "stop" ? "outline" : "ghost"} size="sm" disabled={disabled}>{label}</Button>
+    </DialogTrigger>
+    <DialogContent hideClose={action.busy}>
+      <DialogHeader>
+        <DialogTitle className="[overflow-wrap:anywhere]">{label} {name}?</DialogTitle>
+        <DialogDescription className="[overflow-wrap:anywhere]">
+          {kind === "stop" ? "Interrupt the current turn. The agent will remain available." :
+            "Archive this runtime and mark the agent inactive. Its graph history will remain."}
+          <br />{row.host_id || "Local host"} · {row.runtime_agent_id}
+        </DialogDescription>
+      </DialogHeader>
+      {action.error && <p role="alert" className="px-5 pb-3 text-sm text-destructive">{action.error}</p>}
+      <DialogFooter>
+        <Button disabled={action.busy} variant="outline" onClick={() => action.toggle(false)}>Cancel</Button>
+        <Button disabled={action.busy || disabled} variant="destructive" onClick={() =>
+          void action.send({
+            agent_node_id: row.principal_id,
+            expected_address: row.host_id ? row.host_id + "/" + row.runtime_agent_id : row.runtime_agent_id,
+          }, name)}>{action.busy ? "Requesting…" : label + " agent"}</Button>
+      </DialogFooter>
+    </DialogContent>
+  </Dialog>;
+}
+
+function hostLabel(h: Host) {
+  return h.display_name && h.display_name.toLowerCase() !== h.host_id.toLowerCase() ?
+    h.display_name + " · " + h.host_id : h.host_id;
+}
+
+function AgentDirectory() {
+  const { graph, inspect } = useWork();
+  const [tick, setTick] = useState(0);
+  const [feedback, setFeedback] = useState("");
+  const [search, setSearch] = useState("");
+  const directory = usePluginQuery<{ agents: AgentRow[] }>("plug.agents", "directory", {}, true, tick, 10000);
+  const discovery = usePluginQuery<HostList>("plug.agents", "hosts", {}, true, tick, 10000);
+  // Expire a lease even if the next refresh hangs. Anchor server timestamps
+  // to response time so a skewed client clock cannot hide every host.
+  const offset = discovery?.updatedAt && discovery.data?.server_time_ms ?
+    discovery.data.server_time_ms - discovery.updatedAt : 0;
+  const now = Date.now() + offset;
+  const hosts = (discovery?.data?.hosts ?? []).filter(h => h.expires_at_ms > now);
+  const expires = Math.min(...hosts.map(h => h.expires_at_ms)) - offset;
+  useEffect(() => {
+    if (!Number.isFinite(expires)) return;
+    const timer = setTimeout(() => setTick(n => n + 1), Math.max(1, expires - Date.now()));
+    return () => clearTimeout(timer);
+  }, [expires]);
+  const eligible = hosts.filter(h => h.supports_spawn && h.workspaces.length && h.allowed_roles.length &&
+    h.providers.some(p => p.models.length));
+  const reason = !discovery ? "Checking available hosts…" : discovery.error ? "Unable to load host capabilities." :
+    !discovery.data?.can_spawn ? "You don’t have permission to spawn agents." :
+      !eligible.length ? "No spawn-capable host is online." : undefined;
+  const done = (message: string) => {
+    setFeedback(message);
+    setTick(n => n + 1);
+  };
+  const rows = (directory?.data?.agents ?? []).map(row => {
+    const node = row.principal_id ? graph.byId.get(row.principal_id) : undefined;
+    const name = row.name || (node ? nameOf(node) : row.runtime_agent_id || "Unnamed agent");
+    const host = hosts.find(h => h.host_id === row.host_id && (!row.provider || row.provider === h.provider));
+    const role = row.role || field(node, "role");
+    const runtime = [row.runtime_provider || field(node, "provider") || row.provider, row.model || field(node, "model")].filter(Boolean).join(" / ");
+    return { row, node, name, host, role, runtime };
+  }).filter(({ row, name, role, runtime, host }) =>
+    [name, role, runtime, host?.display_name, row.host_id, row.runtime_agent_id].join(" ").toLowerCase().includes(search.trim().toLowerCase())
+  ).sort((a,b) => a.name.localeCompare(b.name));
+  return <section aria-label="Agents" className="h-full overflow-y-auto px-3 py-4 desk:px-5">
+    <div className="mx-auto grid max-w-6xl grid-cols-1 gap-4">
+      <div className="flex flex-wrap items-center gap-2">
+        <label className="relative mr-auto w-full max-w-sm">
+          <Search className="absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
+          <Input className="pl-9" aria-label="Search agents" placeholder="Search agents, roles, hosts or models" type="search"
+            value={search} onChange={event => setSearch(event.target.value)} />
+        </label>
+        <Button variant="outline" size="icon-touch" aria-label="Refresh agents" onClick={() => setTick(n => n + 1)}><RefreshCw /></Button>
+        <SpawnDialog hosts={eligible} projectEdge={discovery?.data?.project_edge} reason={reason} done={done} />
+      </div>
+      {reason && <p className="text-sm text-muted-foreground" role="status">{reason}</p>}
+      {feedback && <div role="status" className="flex items-center justify-between gap-2 text-sm [overflow-wrap:anywhere]">
+        {feedback}<Button variant="ghost" size="sm" onClick={() => setFeedback("")}>Dismiss</Button>
+      </div>}
+      {!directory ? <p>Loading agents…</p> : directory.error ?
+        <p role="alert">Unable to load the directory. {directory.error}</p> :
+        !rows.length ? <p>{search ? "No matching agents." : "No agents in this directory yet."}
+          {search && <Button variant="link" onClick={() => setSearch("")}>Clear search</Button>}</p> :
+        <ul className="divide-y divide-border rounded-lg border border-border bg-card">
+          {rows.map(({ row, node, name, host, role, runtime }) => {
+            const lifecycle = row.lifecycle;
+            const pending = lifecycle?.status === "pending" || lifecycle?.status === "claimed";
+            const active = row.active !== false && node?.fields.active !== false;
+            const presence = active ? row.presence : "inactive";
+            const manage = discovery?.data?.can_manage && row.principal_id && row.runtime_agent_id && active;
+            const canStop = row.host_id ? host?.supports_stop : row.management?.stop;
+            const canArchive = row.host_id ? host?.supports_archive : row.management?.archive;
+            return <li key={routeKey(row)} className="grid min-w-0 grid-cols-1 items-center gap-3 p-4 text-sm [overflow-wrap:anywhere] lg:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)_auto]">
+              <div className="flex min-w-0 items-start gap-3">
+                <Avatar node={node} fallback={name} agent size="md" />
+                <div className="grid min-w-0 gap-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {node ? <button className="min-w-0 text-left font-semibold hover:underline" onClick={() => inspect(node)}>{name}</button> :
+                      <strong>{name}</strong>}
+                    <Badge tone={presence === "working" ? "info" : presence === "idle" ? "success" : "neutral"}>
+                      {presenceLabel(presence)}
+                    </Badge>
+                  </div>
+                  <span className="text-xs text-muted-foreground">{[role && humanize(role), runtime].filter(Boolean).join(" · ") || "Runtime unknown"}</span>
+                </div>
+              </div>
+              <div className="min-w-0">
+                <p className="flex flex-wrap items-center gap-1.5">
+                  {host && <span className="size-2 shrink-0 rounded-full bg-success" role="img" aria-label="Host connected"
+                    title={"Host last seen " + new Date(host.received_at_ms).toLocaleTimeString()} />}
+                  <span className="min-w-0">{host ? hostLabel(host) : row.host_id || "Local host"}</span>
+                </p>
+                <p className="mt-1 font-mono text-xs text-muted-foreground">{row.runtime_agent_id || "Awaiting binding"}</p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 lg:justify-end">
+                {manage && canStop && <ManageDialog kind="stop" row={row} name={name} disabled={pending} done={done} />}
+                {manage && canArchive && <ManageDialog kind="archive" row={row} name={name} disabled={pending} done={done} />}
+                {manage && !canStop && !canArchive && <span className="text-xs text-muted-foreground">Management unavailable</span>}
+              </div>
+              {lifecycle && <div className="text-xs lg:col-span-3" role="status">
+                <Badge tone={lifecycle.status === "failed" ? "danger" : pending ? "warning" : "neutral"}>
+                  {humanize(lifecycle.kind)} {lifecycle.status === "claimed" ? "in progress" : lifecycle.status}
+                </Badge> {lifecycle.result?.error}
+              </div>}
+            </li>;
+          })}
+        </ul>}
+    </div>
+  </section>;
+}
+
+export function AgentsView() {
+  const { client, session, plugins } = useWork();
+  return plugins.includes("plug.agents") ?
+    <AgentDirectory key={JSON.stringify([client.space, session.actor?.id])} /> : null;
 }

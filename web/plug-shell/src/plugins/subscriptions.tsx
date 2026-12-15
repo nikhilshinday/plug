@@ -17,7 +17,7 @@ import {
 import { projectFamily } from "../decisions";
 import { humanize, nameOf, projectsFor, relTime } from "../model";
 import { useWork } from "../workspace";
-import { deliveryLabel, pluginQuery, useAgentProviders, usePluginQuery, type DeliveryReceipt } from "./agents";
+import { deliveryLabel, pluginQuery, providerFor, type DirectoryAgent, useAgentProviders, usePluginQuery, type DeliveryReceipt } from "./agents";
 
 const plugin = "plug.subscriptions";
 type Watch = { events: string[]; node_types: string[] };
@@ -254,7 +254,7 @@ function WatchFilter({
 function RuleBuilder({ project, done }: { project?: GraphNode; done: () => void }) {
   const { graph, client, session } = useWork();
   const providers = useAgentProviders();
-  const directory = usePluginQuery<{ agents: { principal_id: string | null; provider: string }[] }>(
+  const directory = usePluginQuery<{ agents: DirectoryAgent[] }>(
     "plug.agents",
     "directory",
     {},
@@ -322,7 +322,7 @@ function RuleBuilder({ project, done }: { project?: GraphNode; done: () => void 
     ));
   const sampleId = sample || anchor;
   const bound = (id: string) =>
-    directory?.data?.agents.some((a) => a.principal_id === id && providers.some((p) => p.id === a.provider));
+    directory?.data?.agents.some((a) => a.principal_id === id && providerFor(providers, a));
   const channelAvailable = channel === "pull" || providers.length > 0;
   const specificBound = channel === "pull" || bound(principal);
   const ready = (scope === "space" || !!anchor) && (routing !== "specific" || !!principal) && channelAvailable;

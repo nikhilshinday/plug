@@ -246,7 +246,8 @@ pub(crate) async fn deliveries(
             Row {
                 batch: Some(b),
                 receipt: None,
-                status: "waiting",
+                // The bounded receipt history may rotate before a host reconnects.
+                status: b.bridge.as_ref().map_or("waiting", BridgeDelivery::status),
                 at: b.first,
             },
         );

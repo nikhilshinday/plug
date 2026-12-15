@@ -1125,3 +1125,140 @@ async fn decision_choices_batch_dismiss_comment_addressing_and_activity_wire() {
     calls[6].rpc("history.query",json!({"before_rev":21,"limit":5,"kinds":["node:task:created"],"node_ids":[TASK],
         "within":{"root":PROJECT,"edges":["in_project","parent_project"],"max_depth":16},"actor_ids":["node:author"]}));
 }
+
+fn schedules() -> Reply {
+    Reply::Raw(
+        200,
+        "application/json",
+        br#"{"plugins":["plug.schedules"]}"#.to_vec(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn schedule_commands_are_discovered_and_scoped() {
+    let m = Mock::new(vec![Reply::Raw(
+        200,
+        "application/json",
+        br#"{"plugins":[]}"#.to_vec(),
+    )])
+    .await;
+    let out = m.run(&["schedule", "list"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("plug.schedules is not installed"));
+    assert_eq!(m.finish().len(), 1);
+    let tests = [
+        (
+            vec!["list", "--paused", "false", "--target-id", TASK],
+            "list",
+            json!({"target_id":TASK,"paused":false}),
+        ),
+        (
+            vec!["inspect", "daily"],
+            "inspect",
+            json!({"schedule_id":"daily"}),
+        ),
+        (
+            vec!["runs", "daily", "--limit", "2"],
+            "runs",
+            json!({"schedule_id":"daily","limit":2}),
+        ),
+        (
+            vec![
+                "create",
+                "--name",
+                "Daily",
+                "--target-id",
+                TASK,
+                "--cron",
+                "0 9 * * *",
+                "--prompt",
+                "Check",
+                "--paused",
+            ],
+            "schedule.create",
+            json!({"name":"Daily","target_id":TASK,"cron":"0 9 * * *","prompt":"Check","paused":true}),
+        ),
+        (
+            vec![
+                "update",
+                "daily",
+                "--timezone",
+                "Asia/Tokyo",
+                "--overlap-policy",
+                "queue",
+            ],
+            "schedule.update",
+            json!({"schedule_id":"daily","timezone":"Asia/Tokyo","overlap_policy":"queue"}),
+        ),
+        (
+            vec!["run-once", "daily"],
+            "schedule.run_once",
+            json!({"schedule_id":"daily"}),
+        ),
+        (
+            vec!["pause", "daily"],
+            "schedule.pause",
+            json!({"schedule_id":"daily"}),
+        ),
+        (
+            vec!["resume", "daily"],
+            "schedule.resume",
+            json!({"schedule_id":"daily"}),
+        ),
+        (
+            vec!["delete", "daily"],
+            "schedule.delete",
+            json!({"schedule_id":"daily"}),
+        ),
+    ];
+    for (args, name, params) in tests {
+        let m = Mock::new(vec![schedules(), ok(json!({}))]).await;
+        let mut input = vec!["--dry-run", "schedule"];
+        input.extend(args);
+        m.json(&input);
+        let calls = m.finish();
+        assert_eq!(calls[0].path, "/v1/spaces/test-space/plugins");
+        if name.starts_with("schedule.") {
+            calls[1].plugin("plug.schedules", name, params, true);
+        } else {
+            calls[1].rpc(
+                "plugin.query",
+                json!({"plugin_id":"plug.schedules","name":name,"params":params}),
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn schedule_import_defaults_to_paused_and_refuses_ambiguous_bindings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("export.json");
+    fs::write(&file,json!({"schedules":[
+        {"id":"a","agentId":"unique","cron":"* * * * *","prompt":"One"},
+        {"id":"b","target":{"agentId":"shared","hostId":"remote"},"cron":"0 9 * * *","timeZone":"Asia/Tokyo","prompt":"Two"},
+        {"id":"c","agentId":"shared"},{"id":"d","agentId":"absent"},{"id":"e","target":{"kind":"new-agent"}}
+    ]}).to_string()).unwrap();
+    let m = Mock::new(vec![
+        schedules(),
+        ok(json!({"nodes":[
+        {"id":"one","fields":{"paseo_agent_id":"host/unique"}},
+        {"id":"two","fields":{"paseo_agent_id":"remote/shared"}}
+    ],"next_cursor":"more"})),
+        ok(json!({"nodes":[{"id":"three","fields":{"paseo_agent_id":"shared"}}]})),
+        ok(json!({"revision":4})),
+        ok(json!({"revision":5})),
+    ])
+    .await;
+    let report = m.json(&["schedule", "import-paseo", "--file", file.to_str().unwrap()]);
+    assert_eq!(report["unmapped"].as_array().unwrap().len(), 3);
+    assert!(
+        report["unmapped"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("ambiguous")
+    );
+    assert_eq!(report["imported"][1]["target_id"], "two");
+    let calls = m.finish();
+    calls[3].plugin("plug.schedules","schedule.create",json!({"schedule_id":"paseo-a","name":"a","target_id":"one","cron":"* * * * *","timezone":"UTC","prompt":"One","paused":true}),false);
+    calls[4].plugin("plug.schedules","schedule.create",json!({"schedule_id":"paseo-b","name":"b","target_id":"two","cron":"0 9 * * *","timezone":"Asia/Tokyo","prompt":"Two","paused":true}),false);
+}

@@ -5,6 +5,7 @@ import { nodeId, role } from "./settings";
 export const delegation = z.object({ kind: z.enum(["human", "agent"]), nodeId });
 export const principal = z.object({
   paseoAgentId: z.string(),
+  runtimeHostId: z.string().optional(),
   agentNodeId: nodeId,
   role,
   delegatedBy: delegation,

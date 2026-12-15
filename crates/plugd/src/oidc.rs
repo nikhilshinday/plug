@@ -14,6 +14,10 @@ struct Oidc {
     jwks_uri: Option<String>,
     allowed_algorithms: Option<Vec<Algorithm>>,
     browser: Option<Browser>,
+    #[serde(default)]
+    space_admins: Vec<String>,
+    #[serde(default)]
+    space_admin_roles: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -103,6 +107,8 @@ pub(super) async fn configure(path: &Path, cfg: &mut Config) -> Result<(), Failu
             verifier.clone(),
         )?);
     }
+    cfg.space_admins.extend(p.space_admins);
+    cfg.space_admin_roles.extend(p.space_admin_roles);
     cfg.bearer_verifiers.push(verifier);
     Ok(())
 }

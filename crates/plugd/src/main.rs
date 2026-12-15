@@ -54,6 +54,18 @@ struct Args {
     /// Trusted OIDC issuer configuration (static PEM or JWKS, optional browser login).
     #[arg(long, env = "PLUG_OIDC_CONFIG")]
     oidc_config: Option<PathBuf>,
+    /// OIDC subjects (`oidc:{iss}|{sub}` or raw `sub`) allowed to create spaces via HTTP.
+    #[arg(long = "space-admin", env = "PLUG_SPACE_ADMINS", value_delimiter = ',')]
+    space_admins: Vec<String>,
+    /// OIDC role/group names allowed to create spaces via HTTP.
+    #[arg(long = "space-admin-role", env = "PLUG_SPACE_ADMIN_ROLES", value_delimiter = ',')]
+    space_admin_roles: Vec<String>,
+    /// Directory of extra `*.json` ontology starter templates offered when creating spaces.
+    #[arg(long, env = "PLUG_TEMPLATES_DIR")]
+    templates_dir: Option<PathBuf>,
+    /// Omit the space ID list from unauthenticated `/healthz` responses.
+    #[arg(long, env = "PLUG_HIDE_HEALTHZ_SPACES")]
+    hide_healthz_spaces: bool,
     #[command(flatten)]
     extensions: extensions::ExtensionOptions,
 }
@@ -177,8 +189,24 @@ async fn run() -> Result<(), Failure> {
             .origin
             .unwrap_or_else(|| format!("http://localhost:{}", address.port())),
         rp_id: args.rp_id,
+        space_admins: args
+            .space_admins
+            .into_iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        space_admin_roles: args
+            .space_admin_roles
+            .into_iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        hide_healthz_spaces: args.hide_healthz_spaces,
         ..Default::default()
     };
+    if let Some(dir) = args.templates_dir {
+        cfg.space_templates = plug_net::load_templates_dir(&dir)?;
+    }
     if let Some(path) = args.passkeys_file {
         cfg.passkeys = passkeys(&path)?
     }

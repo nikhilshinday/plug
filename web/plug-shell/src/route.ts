@@ -21,7 +21,7 @@ export type View =
   | { name: "work"; mode: WorkLayout }
   | { name: "activity" | "agents" | "automations" | "schedules" }
   | { name: "releases" }
-  | { name: "admin"; tool: "ontology"; overview?: boolean; type?: string; direction?: "from" | "to" }
+  | { name: "admin"; tool: "ontology" | "access"; overview?: boolean; type?: string; direction?: "from" | "to" }
   | { name: "surface"; id: string };
 
 export interface Route {
@@ -75,8 +75,9 @@ export function parseHash(hash: string): Route {
       route.view = { name: "releases" };
       break;
     case "admin": {
+      const tool = parts[1] === "access" ? "access" : "ontology";
       const direction = params.get("direction");
-      route.view = { name: "admin", tool: "ontology", ...(params.get("overview") === "1" ? { overview: true } : {}), ...(direction === "from" || direction === "to" ? { direction } : {}), ...(params.get("type") ? { type: params.get("type")! } : {}) };
+      route.view = { name: "admin", tool, ...(tool === "ontology" && params.get("overview") === "1" ? { overview: true } : {}), ...(tool === "ontology" && (direction === "from" || direction === "to") ? { direction } : {}), ...(tool === "ontology" && params.get("type") ? { type: params.get("type")! } : {}) };
       break;
     }
     case "surface":
@@ -127,6 +128,9 @@ export function formatHash(route: Route): string {
 function isNewPage(a: Route, b: Route) {
   return (
     a.view?.name !== b.view?.name ||
+    (a.view?.name === "admin" &&
+      b.view?.name === "admin" &&
+      a.view.tool !== b.view.tool) ||
     (a.view?.name === "surface" &&
       b.view?.name === "surface" &&
       a.view.id !== b.view.id) ||

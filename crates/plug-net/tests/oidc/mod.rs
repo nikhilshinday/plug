@@ -57,6 +57,7 @@ struct Idp {
     reads: AtomicUsize,
     exchanges: AtomicUsize,
     claims: Mutex<Value>,
+    silent_error: Mutex<Option<String>>,
     secret: Option<String>,
 }
 impl Idp {
@@ -69,6 +70,7 @@ impl Idp {
             reads: Default::default(),
             exchanges: Default::default(),
             claims: Mutex::new(json!({})),
+            silent_error: Mutex::new(None),
             secret: secret.map(str::to_owned),
         });
         let routes = Router::new()
@@ -88,6 +90,12 @@ impl Idp {
                 assert_eq!(p["code_challenge_method"], "S256");
                 assert_eq!(B64.decode(&p["nonce"]).unwrap().len(), 32);
                 assert_eq!(B64.decode(&p["state"]).unwrap().len(), 32);
+                if p.get("prompt").map(String::as_str) == Some("none")
+                    && let Some(err) = idp.silent_error.lock().unwrap().clone()
+                {
+                    let callback = Url::parse_with_params(CALLBACK, [("state", &p["state"]), ("error", &err)]).unwrap();
+                    return (StatusCode::FOUND, [("location", callback.to_string())]);
+                }
                 let code = format!("test-{}", p["state"]);
                 let callback = Url::parse_with_params(CALLBACK, [("state", &p["state"]), ("code", &code)]).unwrap();
                 idp.codes.lock().unwrap().insert(code, p);
@@ -101,7 +109,7 @@ impl Idp {
         idp
     }
 
-    async fn fixture(&self) -> Fixture {
+    async fn fixture_with(&self, customize: impl FnOnce(&mut Config)) -> Fixture {
         let metadata = OidcDiscovery::fetch(&self.issuer).await.unwrap();
         let verifier = Arc::new(
             OidcJwtAuthPlugin::from_jwks(
@@ -124,17 +132,36 @@ impl Idp {
             verifier.clone(),
         )
         .unwrap();
-        let f = Fixture::start(Config {
+        let mut cfg = Config {
             origin: "https://shell.example".into(),
             rp_id: "shell.example".into(),
             allow_anonymous_loopback: true,
             browser_oidc: Some(browser),
             bearer_verifiers: vec![verifier],
             ..Default::default()
-        })
-        .await;
-        f.create().await;
+        };
+        customize(&mut cfg);
+        let loopback = cfg.allow_anonymous_loopback;
+        let f = Fixture::start(cfg).await;
+        if loopback {
+            f.create().await;
+        } else {
+            f.app
+                .kernel()
+                .create_space(
+                    &plug_net::Server::bootstrap_actor(),
+                    space(),
+                    f.doc.clone(),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
         f
+    }
+
+    async fn fixture(&self) -> Fixture {
+        self.fixture_with(|_| {}).await
     }
 
     fn claims(&self, audience: &str, nonce: &str) -> Value {
@@ -486,4 +513,396 @@ async fn jwks_verifies_rsa_and_p256_and_applies_the_configured_allowlist() {
             .await
             .is_err()
     );
+}
+
+impl Flow {
+    async fn start_url(f: &Fixture, start_url: Url) -> Self {
+        let client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let response = client.get(start_url).send().await.unwrap();
+        assert_eq!(response.status(), 302);
+        let set = response.headers()["set-cookie"].to_str().unwrap();
+        let cookie = set.split(';').next().unwrap().to_owned();
+        let auth = client
+            .get(response.headers()["location"].to_str().unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(auth.status(), 302);
+        let redirect = Url::parse(auth.headers()["location"].to_str().unwrap()).unwrap();
+        let mut callback = Url::parse(&f.base).unwrap().join(redirect.path()).unwrap();
+        callback.set_query(redirect.query());
+        Self {
+            client,
+            callback,
+            cookie,
+        }
+    }
+}
+
+fn session_cookie_from(r: &Response) -> String {
+    r.headers()
+        .get_all("set-cookie")
+        .iter()
+        .map(|h| h.to_str().unwrap())
+        .find(|v| v.starts_with("plug_session="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test]
+async fn silent_prompt_none_auto_logins_or_returns_cleanly_without_error() {
+    let idp = Idp::start(None).await;
+    let f = idp
+        .fixture_with(|cfg| {
+            cfg.allow_anonymous_loopback = false;
+        })
+        .await;
+
+    // Unsupported prompt values are rejected before redirecting.
+    let bad = Url::parse_with_params(
+        &format!("{}/v1/auth/oidc/start", f.base),
+        [("prompt", "login")],
+    )
+    .unwrap();
+    assert_eq!(f.client.get(bad).send().await.unwrap().status(), 400);
+
+    // When IdP has no active session, silent prompt=none redirects cleanly with sso_checked=1 and no auth_error.
+    *idp.silent_error.lock().unwrap() = Some("login_required".into());
+    let start_silent = Url::parse_with_params(
+        &format!("{}/v1/auth/oidc/start", f.base),
+        [("prompt", "none"), ("return_to", "#decisions")],
+    )
+    .unwrap();
+    let r = Flow::start_url(&f, start_silent.clone()).await.finish().await;
+    assert_eq!(r.status(), 302);
+    assert_eq!(r.headers()["location"], "/?sso_checked=1#decisions");
+    assert_eq!(r.headers().get_all("set-cookie").iter().count(), 1);
+    assert_eq!(idp.exchanges.load(Ordering::SeqCst), 0);
+
+    // When IdP already has an active session, prompt=none completes sign-in automatically.
+    *idp.silent_error.lock().unwrap() = None;
+    let r = Flow::start_url(&f, start_silent).await.finish().await;
+    assert_eq!(r.status(), 302);
+    assert_eq!(r.headers()["location"], "/#decisions");
+    let cookie = session_cookie_from(&r);
+    let me: Value = f
+        .client
+        .get(format!("{}/v1/auth/me", f.base))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(me["authenticated"], true);
+    assert_eq!(me["scope"], "host");
+    assert_eq!(me["subject"], format!("oidc:{}|alice", idp.issuer));
+    assert_eq!(me["can_create_spaces"], false);
+}
+
+#[tokio::test]
+async fn host_oidc_session_supports_multi_space_selection_creation_and_bindings_management() {
+    let idp = Idp::start(Some("secret")).await;
+    let subject = format!("oidc:{}|alice", idp.issuer);
+    let f = idp
+        .fixture_with(|cfg| {
+            cfg.allow_anonymous_loopback = false;
+            cfg.space_admins = vec!["alice".into()];
+            cfg.hide_healthz_spaces = true;
+        })
+        .await;
+
+    // /healthz omits spaces when hide_healthz_spaces is enabled.
+    let health: Value = f
+        .client
+        .get(format!("{}/healthz", f.base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(health.get("spaces").is_none());
+
+    // Host /v1/auth/me advertises host OIDC login before authentication.
+    let anon: Value = f
+        .client
+        .get(format!("{}/v1/auth/me", f.base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        anon,
+        json!({"authenticated":false,"oidc":{"enabled":true,"display_name":"SSO","login_url":"/v1/auth/oidc/start"}})
+    );
+
+    // Host OIDC login succeeds even before any space binding exists.
+    let start = Url::parse_with_params(
+        &format!("{}/v1/auth/oidc/start", f.base),
+        [("return_to", "/")],
+    )
+    .unwrap();
+    let r = Flow::start_url(&f, start).await.finish().await;
+    assert_eq!(r.status(), 302);
+    let alice_cookie = session_cookie_from(&r);
+
+    let me: Value = f
+        .client
+        .get(format!("{}/v1/auth/me", f.base))
+        .header("cookie", &alice_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(me["authenticated"], true);
+    assert_eq!(me["can_create_spaces"], true);
+
+    // Initially Alice has 0 bound spaces (test-space exists, but Alice isn't bound in it!).
+    let initial_spaces: Value = f
+        .client
+        .get(format!("{}/v1/spaces", f.base))
+        .header("cookie", &alice_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(initial_spaces["spaces"].as_array().unwrap().len(), 0);
+    assert_eq!(initial_spaces["can_create_spaces"], true);
+
+    // Starter templates are discoverable.
+    let templates: Value = f
+        .client
+        .get(format!("{}/v1/space-templates", f.base))
+        .header("cookie", &alice_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ids: Vec<&str> = templates["templates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&"workspace") && ids.contains(&"minimal"));
+
+    // Create two spaces using built-in templates; Alice is auto-bound as admin in both.
+    for (space_id, template) in [("alpha-ops", "workspace"), ("beta-notes", "minimal")] {
+        let created = f
+            .client
+            .post(format!("{}/v1/spaces", f.base))
+            .header("cookie", &alice_cookie)
+            .header("Plug-RPC", "1")
+            .json(&json!({
+                "space_id": space_id,
+                "template": template,
+                "creator_name": "Alice Admin",
+                "creator_handle": "alice"
+            }))
+            .send()
+            .await
+            .unwrap();
+        let status = created.status();
+        let body: Value = created.json().await.unwrap();
+        assert_eq!(status, 201, "create_space({space_id}, {template}) failed: {body}");
+        assert_eq!(body["space"]["space_id"], space_id);
+        assert!(body["creator_principal_id"].as_str().is_some());
+    }
+
+    // Duplicate space creation returns 409 Conflict.
+    let dup = f
+        .client
+        .post(format!("{}/v1/spaces", f.base))
+        .header("cookie", &alice_cookie)
+        .header("Plug-RPC", "1")
+        .json(&json!({"space_id": "alpha-ops", "template": "workspace"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup.status(), 409);
+
+    // GET /v1/spaces now lists ONLY the two spaces Alice has bindings in (not test-space!).
+    let listed: Value = f
+        .client
+        .get(format!("{}/v1/spaces", f.base))
+        .header("cookie", &alice_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let space_ids: Vec<&str> = listed["spaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["space_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(space_ids, vec!["alpha-ops", "beta-notes"]);
+    assert!(listed["spaces"].as_array().unwrap().iter().all(|s| s["is_admin"] == true));
+
+    // Accessing an unbound space with Alice's host session fails closed (401/unauthenticated).
+    let unbound_me: Value = f
+        .client
+        .get(format!("{}/v1/spaces/test-space/auth/me", f.base))
+        .header("cookie", &alice_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(unbound_me["authenticated"], false);
+
+    // Space admin can inspect principals and OIDC bindings in alpha-ops.
+    let bindings: Value = f
+        .client
+        .get(format!("{}/v1/spaces/alpha-ops/auth/bindings", f.base))
+        .header("cookie", &alice_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bindings["issuer"], idp.issuer);
+    let principals = bindings["principals"].as_array().unwrap();
+    assert_eq!(principals.len(), 1);
+    assert_eq!(principals[0]["bindings"][0]["actor_id"], subject);
+
+    // Alice creates a member principal (Bob) in alpha-ops and binds Bob's OIDC subject.
+    let bob_create: Value = f
+        .client
+        .post(format!("{}/v1/spaces/alpha-ops/rpc", f.base))
+        .header("cookie", &alice_cookie)
+        .header("Plug-RPC", "1")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tx.apply",
+            "params": {
+                "changeset": {
+                    "ops": [{
+                        "op": "create_node",
+                        "node_type": "human",
+                        "fields": {"name": "Bob Member", "handle": "bob", "role": "member", "active": true}
+                    }]
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bob_node_id = bob_create["result"]["results"][0]["node_id"].as_str().unwrap();
+    let bob_subject = format!("oidc:{}|bob", idp.issuer);
+    let bind_res: Value = f
+        .client
+        .post(format!("{}/v1/spaces/alpha-ops/rpc", f.base))
+        .header("cookie", &alice_cookie)
+        .header("Plug-RPC", "1")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "plugin.command",
+            "params": {
+                "plugin_id": "std.principals",
+                "name": "bind_credential",
+                "params": {"inner_plugin_id": "builtin.oidc", "actor_id": bob_subject, "node_id": bob_node_id}
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(bind_res.get("result").is_some(), "bind failed: {bind_res}");
+
+    // Bob logs in via host OIDC: sees only alpha-ops (is_admin=false), cannot create spaces (403), cannot read bindings (403).
+    *idp.claims.lock().unwrap() = json!({"sub": "bob", "email": "bob@example.test"});
+    let bob_r = Flow::start_url(
+        &f,
+        Url::parse(&format!("{}/v1/auth/oidc/start", f.base)).unwrap(),
+    )
+    .await
+    .finish()
+    .await;
+    let bob_cookie = session_cookie_from(&bob_r);
+    let bob_spaces: Value = f
+        .client
+        .get(format!("{}/v1/spaces", f.base))
+        .header("cookie", &bob_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bob_spaces["spaces"].as_array().unwrap().len(), 1);
+    assert_eq!(bob_spaces["spaces"][0]["space_id"], "alpha-ops");
+    assert_eq!(bob_spaces["spaces"][0]["is_admin"], false);
+    assert_eq!(bob_spaces["can_create_spaces"], false);
+
+    assert_eq!(
+        f.client
+            .post(format!("{}/v1/spaces", f.base))
+            .header("cookie", &bob_cookie)
+            .header("Plug-RPC", "1")
+            .json(&json!({"space_id": "forbidden-space", "template": "minimal"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        f.client
+            .get(format!("{}/v1/spaces/alpha-ops/auth/bindings", f.base))
+            .header("cookie", &bob_cookie)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+
+    // Host logout revokes Alice's session across all spaces.
+    let out = f
+        .client
+        .post(format!("{}/v1/auth/logout", f.base))
+        .header("cookie", &alice_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(out.status(), 200);
+    let after_logout: Value = f
+        .client
+        .get(format!("{}/v1/auth/me", f.base))
+        .header("cookie", &alice_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after_logout["authenticated"], false);
 }

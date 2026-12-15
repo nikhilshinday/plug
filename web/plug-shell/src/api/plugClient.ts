@@ -2,14 +2,20 @@ import type {
   Assertion,
   BlobInfo,
   Challenge,
+  CreateSpaceInput,
+  CreateSpaceResult,
   DecisionExplanation,
   DemoTransport,
   Fields,
+  HostSession,
   LiveStatus,
   PolicyGuide,
   PresenceTarget,
   RpcMethods,
   Session,
+  SpaceBindingsResponse,
+  SpaceSummary,
+  SpaceTemplateSummary,
 } from "./types";
 
 export class PlugError extends Error {
@@ -185,8 +191,8 @@ export class PlugClient {
       assertion,
     );
   }
-  startOidc(loginUrl: string) {
-    window.location.assign(loginUrl + "?return_to=" + encodeURIComponent(window.location.hash || ""));
+  startOidc(loginUrl: string, opts?: { silent?: boolean; space?: string }) {
+    window.location.assign(buildOidcStartUrl(loginUrl, opts));
   }
   me(): Promise<Session> {
     return this.demo
@@ -197,10 +203,25 @@ export class PlugClient {
           AbortSignal.timeout(6000),
         );
   }
-  spaces() {
+  spaces(): Promise<{ spaces: SpaceSummary[]; can_create_spaces?: boolean }> {
     return this.demo
-      ? Promise.resolve({ spaces: [{ space_id: this.space }] })
-      : this.json<{ spaces: { space_id: string }[] }>("/v1/spaces");
+      ? Promise.resolve({ spaces: [{ space_id: this.space, is_admin: true }] })
+      : this.json<{ spaces: SpaceSummary[]; can_create_spaces?: boolean }>("/v1/spaces");
+  }
+  bindings(): Promise<SpaceBindingsResponse> {
+    if (this.demo) {
+      return Promise.resolve({
+        issuer: null,
+        principal_types: [],
+        principals: [],
+        orphan_bindings: [],
+      });
+    }
+    return this.json<SpaceBindingsResponse>(
+      this.base + "/auth/bindings",
+      undefined,
+      AbortSignal.timeout(8000),
+    );
   }
   login(token: string) {
     return this.json<Session>(this.base + "/auth/login/token", { token });
@@ -368,4 +389,80 @@ export class PlugClient {
       stream.close();
     };
   }
+}
+
+export function buildOidcStartUrl(
+  loginUrl: string,
+  opts?: { silent?: boolean; space?: string; returnTo?: string },
+): string {
+  const returnTo = opts?.returnTo ?? (window.location.hash || "");
+  let url = loginUrl + "?return_to=" + encodeURIComponent(returnTo);
+  if (opts?.space) url += "&space=" + encodeURIComponent(opts.space);
+  if (opts?.silent) url += "&prompt=none";
+  return url;
+}
+
+export function startHostOidc(
+  loginUrl: string,
+  opts?: { silent?: boolean; space?: string; returnTo?: string },
+) {
+  window.location.assign(buildOidcStartUrl(loginUrl, opts));
+}
+
+async function hostJson<T>(
+  url: string,
+  payload?: object,
+  signal?: AbortSignal,
+): Promise<T> {
+  const response = await fetch(url, {
+    signal,
+    method: payload === undefined ? "GET" : "POST",
+    credentials: "same-origin",
+    headers:
+      payload === undefined
+        ? {}
+        : { "Content-Type": "application/json", "Plug-RPC": "1" },
+    body: payload === undefined ? undefined : JSON.stringify(payload),
+  });
+  const data = await body(response);
+  if (!response.ok) {
+    throw new PlugError(
+      data.error?.message ?? data.message ?? response.statusText,
+      data.error?.code ?? data.code ?? "http_error",
+      response.status,
+      data,
+    );
+  }
+  return data;
+}
+
+export function hostMe(): Promise<HostSession> {
+  return hostJson<HostSession>("/v1/auth/me", undefined, AbortSignal.timeout(6000));
+}
+
+export function hostLogout(): Promise<{ ok: boolean }> {
+  return hostJson<{ ok: boolean }>("/v1/auth/logout", {});
+}
+
+export function hostSpaces(): Promise<{ spaces: SpaceSummary[]; can_create_spaces?: boolean }> {
+  return hostJson<{ spaces: SpaceSummary[]; can_create_spaces?: boolean }>(
+    "/v1/spaces",
+    undefined,
+    AbortSignal.timeout(8000),
+  );
+}
+
+export function hostSpaceTemplates(): Promise<{
+  templates: SpaceTemplateSummary[];
+  can_create_spaces?: boolean;
+}> {
+  return hostJson<{ templates: SpaceTemplateSummary[]; can_create_spaces?: boolean }>(
+    "/v1/space-templates",
+    undefined,
+    AbortSignal.timeout(8000),
+  );
+}
+
+export function hostCreateSpace(input: CreateSpaceInput): Promise<CreateSpaceResult> {
+  return hostJson<CreateSpaceResult>("/v1/spaces", input, AbortSignal.timeout(15000));
 }

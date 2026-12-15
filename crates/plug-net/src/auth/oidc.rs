@@ -55,6 +55,7 @@ impl BrowserOidc {
                     | "state"
                     | "code_challenge"
                     | "code_challenge_method"
+                    | "prompt"
             )
         }) {
             return Err(invalid(
@@ -75,6 +76,14 @@ impl BrowserOidc {
     pub(super) fn discovery(&self, space: &SpaceId) -> Value {
         json!({"enabled":true, "display_name":self.display_name, "login_url":format!("/v1/spaces/{space}/auth/oidc/start")})
     }
+
+    pub(super) fn host_discovery(&self) -> Value {
+        json!({"enabled":true, "display_name":self.display_name, "login_url":"/v1/auth/oidc/start"})
+    }
+
+    pub(super) fn issuer(&self) -> &str {
+        self.verifier.issuer()
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -82,7 +91,12 @@ struct Transaction {
     state: String,
     nonce: String,
     code_verifier: String,
-    space: SpaceId,
+    #[serde(default)]
+    space: Option<SpaceId>,
+    #[serde(default)]
+    host_scoped: bool,
+    #[serde(default)]
+    silent: bool,
     return_to: String,
     expires: i64,
 }
@@ -91,9 +105,21 @@ struct Transaction {
 pub(crate) struct Start {
     #[serde(default)]
     return_to: String,
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
+    space: Option<String>,
 }
 
-fn destination(origin: &str, space: &SpaceId, target: &str) -> Result<String, ApiError> {
+fn validate_prompt(prompt: Option<&str>) -> Result<bool, ApiError> {
+    match prompt {
+        None | Some("") => Ok(false),
+        Some("none") => Ok(true),
+        Some(_) => Err(invalid("unsupported prompt parameter")),
+    }
+}
+
+fn destination(origin: &str, space: Option<&SpaceId>, target: &str) -> Result<String, ApiError> {
     let invalid_target = || invalid("return_to must be a local path or fragment");
     if target.len() > 1536
         || target.contains(['\\', ' '])
@@ -110,14 +136,43 @@ fn destination(origin: &str, space: &SpaceId, target: &str) -> Result<String, Ap
     }
     let pairs: Vec<_> = url
         .query_pairs()
-        .filter(|(key, _)| key != "space" && key != "auth_error")
+        .filter(|(key, _)| {
+            key != "auth_error"
+                && key != "sso_checked"
+                && (space.is_none() || key != "space")
+        })
+        .map(|p| (p.0.into_owned(), p.1.into_owned()))
+        .collect();
+    {
+        let mut qp = url.query_pairs_mut();
+        qp.clear().extend_pairs(pairs);
+        if let Some(space) = space {
+            qp.append_pair("space", space.as_str());
+        }
+    }
+    if url.query() == Some("") {
+        url.set_query(None);
+    }
+    Ok(url[Position::BeforePath..].to_owned())
+}
+
+fn with_query_param(origin: &str, target: &str, key: &str, val: &str) -> String {
+    let Ok(base) = Url::parse(origin) else {
+        return format!("/?{key}={val}");
+    };
+    let Ok(mut url) = base.join(target) else {
+        return format!("/?{key}={val}");
+    };
+    let pairs: Vec<_> = url
+        .query_pairs()
+        .filter(|(k, _)| k != key)
         .map(|p| (p.0.into_owned(), p.1.into_owned()))
         .collect();
     url.query_pairs_mut()
         .clear()
         .extend_pairs(pairs)
-        .append_pair("space", space.as_str());
-    Ok(url[Position::BeforePath..].to_owned())
+        .append_pair(key, val);
+    url[Position::BeforePath..].to_owned()
 }
 
 fn tx_cookie(value: &str, age: i64, secure: bool) -> String {
@@ -137,36 +192,43 @@ fn redirect(location: &str) -> Response {
         .into_response()
 }
 
-pub(crate) async fn start(
-    State(app): State<App>,
-    Path(space): Path<String>,
-    Query(query): Query<Start>,
+fn begin_flow(
+    app: &Server,
+    space: Option<SpaceId>,
+    host_scoped: bool,
+    query: Start,
 ) -> Result<Response, HttpError> {
     let browser = app
         .browser_oidc
         .as_ref()
         .ok_or_else(|| missing("browser OIDC unavailable"))?;
-    let space = SpaceId::parse(space)?;
+    let silent = validate_prompt(query.prompt.as_deref())?;
     let tx = Transaction {
         state: random::<32>()?,
         nonce: random::<32>()?,
         code_verifier: random::<32>()?,
-        return_to: destination(&app.origin, &space, &query.return_to)?,
+        return_to: destination(&app.origin, space.as_ref(), &query.return_to)?,
         space,
+        host_scoped,
+        silent,
         expires: SystemClock.now_ms() + TX_SECONDS * 1000,
     };
     let challenge = B64.encode(digest::digest(&digest::SHA256, tx.code_verifier.as_bytes()));
     let mut authorization = browser.authorization.clone();
-    authorization
-        .query_pairs_mut()
-        .append_pair("response_type", "code")
-        .append_pair("client_id", &browser.client_id)
-        .append_pair("redirect_uri", &format!("{}{CALLBACK}", app.origin))
-        .append_pair("scope", &browser.scope)
-        .append_pair("state", &tx.state)
-        .append_pair("nonce", &tx.nonce)
-        .append_pair("code_challenge", &challenge)
-        .append_pair("code_challenge_method", "S256");
+    {
+        let mut qp = authorization.query_pairs_mut();
+        qp.append_pair("response_type", "code")
+            .append_pair("client_id", &browser.client_id)
+            .append_pair("redirect_uri", &format!("{}{CALLBACK}", app.origin))
+            .append_pair("scope", &browser.scope)
+            .append_pair("state", &tx.state)
+            .append_pair("nonce", &tx.nonce)
+            .append_pair("code_challenge", &challenge)
+            .append_pair("code_challenge_method", "S256");
+        if silent {
+            qp.append_pair("prompt", "none");
+        }
+    }
     let signed = app.sessions.sign(TX_DOMAIN, &tx)?;
     if signed.len() > 3800 {
         return Err(invalid("return_to is too large for a transaction cookie").into());
@@ -178,6 +240,28 @@ pub(crate) async fn start(
             .map_err(|_| invalid("invalid transaction cookie"))?,
     );
     Ok(res)
+}
+
+pub(crate) async fn start(
+    State(app): State<App>,
+    Path(space): Path<String>,
+    Query(query): Query<Start>,
+) -> Result<Response, HttpError> {
+    let space = SpaceId::parse(space)?;
+    begin_flow(&app, Some(space), false, query)
+}
+
+pub(crate) async fn start_host(
+    State(app): State<App>,
+    Query(query): Query<Start>,
+) -> Result<Response, HttpError> {
+    let space = query
+        .space
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(SpaceId::parse)
+        .transpose()?;
+    begin_flow(&app, space, true, query)
 }
 
 #[derive(Deserialize)]
@@ -211,6 +295,18 @@ pub(crate) async fn callback(
     res
 }
 
+fn is_silent_login_required(err: Option<&str>) -> bool {
+    matches!(
+        err,
+        Some(
+            "login_required"
+                | "interaction_required"
+                | "consent_required"
+                | "account_selection_required"
+        )
+    )
+}
+
 async fn finish(
     app: &Server,
     peer: SocketAddr,
@@ -223,12 +319,22 @@ async fn finish(
         .ok_or_else(|| missing("browser OIDC unavailable"))?;
     let signed = named_cookie(headers, TX_COOKIE)?.ok_or_else(unauth)?;
     let tx: Transaction = app.sessions.open(TX_DOMAIN, signed)?;
-    let error = |reason: &str| redirect(&format!("/?space={}&auth_error={reason}", tx.space));
+    let error = |reason: &str| {
+        if let Some(space) = &tx.space {
+            redirect(&format!("/?space={space}&auth_error={reason}"))
+        } else {
+            redirect(&format!("/?auth_error={reason}"))
+        }
+    };
     let Ok(Query(query)) = query else {
         return Ok(error("invalid_transaction"));
     };
     if tx.expires <= SystemClock.now_ms() || query.state.as_deref() != Some(&tx.state) {
         return Ok(error("invalid_transaction"));
+    }
+    if tx.silent && is_silent_login_required(query.error.as_deref()) {
+        let target = with_query_param(&app.origin, &tx.return_to, "sso_checked", "1");
+        return Ok(redirect(&target));
     }
     if query.error.is_some() {
         return Ok(error("idp_error"));
@@ -259,12 +365,30 @@ async fn finish(
     };
     let subject = raw.id.clone();
     let claims = raw.claims.clone();
-    // Signature and token time checks have completed. The new space session
-    // has its own lifetime and remains subject to the principal decorator.
+    // Signature and token time checks have completed. The new Plug session
+    // has its own lifetime and remains subject to the per-space principal decorator.
     let expires = SystemClock.now_ms() + SESSION_TTL_MS;
+    if tx.host_scoped {
+        let login = Login::Oidc {
+            subject: subject.clone(),
+            principal: None,
+            claims,
+            expires,
+        };
+        let mut res = redirect(&tx.return_to);
+        let cookie = app.host_session_cookie(&subject, expires, login)?;
+        res.headers_mut().append(
+            header::SET_COOKIE,
+            HeaderValue::try_from(cookie).map_err(|_| store_error())?,
+        );
+        return Ok(res);
+    }
+    let Some(space) = tx.space.clone() else {
+        return Ok(error("invalid_transaction"));
+    };
     raw.caveats.expires_at_ms = Some(expires);
-    raw.caveats.allowed_spaces = Some(vec![tx.space.clone()]);
-    let actor = match app.bound_subject(&base_request(&tx.space, peer), raw).await {
+    raw.caveats.allowed_spaces = Some(vec![space.clone()]);
+    let actor = match app.bound_subject(&base_request(&space, peer), raw).await {
         Ok(actor) => actor,
         Err(e)
             if matches!(
@@ -278,12 +402,12 @@ async fn finish(
     };
     let login = Login::Oidc {
         subject,
-        principal: actor.id.clone(),
+        principal: Some(actor.id.clone()),
         claims,
         expires,
     };
     let mut res = redirect(&tx.return_to);
-    let cookie = app.session_cookie(&tx.space, &actor, login)?;
+    let cookie = app.session_cookie(&space, &actor, login)?;
     res.headers_mut().append(
         header::SET_COOKIE,
         HeaderValue::try_from(cookie).map_err(|_| store_error())?,

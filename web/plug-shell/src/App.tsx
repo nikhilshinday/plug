@@ -6,6 +6,8 @@ import {
   CalendarClock,
   Blocks,
   Box,
+  Check,
+  ChevronsUpDown,
   Columns3,
   Flag,
   GitPullRequest,
@@ -16,6 +18,8 @@ import {
   Moon,
   Plus,
   Search,
+  Settings2,
+  Shield,
   SlidersHorizontal,
   Sun,
   X,
@@ -23,12 +27,21 @@ import {
 import { AgentsView } from "./plugins/agents";
 import { shellLayout } from "./shellManifest";
 import { PlugClient } from "./api/plugClient";
-import type { GraphNode, LiveStatus, Session, Spec } from "./api/types";
-import { AuthGate, PasskeyStepUp, type StepRequest } from "./components/AuthGate";
+import type { GraphNode, LiveStatus, Session, SpaceSummary, Spec } from "./api/types";
+import { AuthGate, HostAuthGate, PasskeyStepUp, type StepRequest } from "./components/AuthGate";
 import NewSurface from "./components/NewSurface";
+import { SpaceAccess } from "./components/SpaceAccess";
+import { SpacesHub } from "./components/SpacesHub";
 import { Empty, Principal } from "./components/UI";
 import { CountBadge } from "./components/ui/badge";
 import { Button } from "./components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "./components/ui/dropdown-menu";
 import { Sidebar, ProjectTree, OrphanMilestones, NavItem, GroupLabel, byName } from "./components/Sidebar";
 import ProjectOverview from "./surfaces/ProjectOverview";
 import {
@@ -38,7 +51,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "./components/ui/dialog";
-import { Kbd, NativeSelect } from "./components/ui/input";
+import { Kbd } from "./components/ui/input";
 import {
   Sheet,
   SheetBody,
@@ -118,7 +131,7 @@ const viewTitle = (view: View | undefined, tasksLabel: string, surface?: GraphNo
     case "releases":
       return "Releases & Milestones";
     case "admin":
-      return "Ontology";
+      return view.tool === "access" ? "Space access" : "Ontology";
     case "surface":
       return surface ? surfaceTitle(surface) : "Surface";
     default:
@@ -135,17 +148,19 @@ function Shell({
   session,
   logout,
   switchSpace,
+  openSpaces,
 }: {
   client: PlugClient;
   session: Session;
   logout: () => Promise<void>;
   switchSpace: (id: string) => void;
+  openSpaces?: () => void;
 }) {
   const [graph, setGraph] = useState<Graph | null>(null),
     [status, setStatus] = useState<LiveStatus>("Connecting"),
     [error, setError] = useState(""),
     [plugins, setPlugins] = useState<string[]>([]),
-    [spaces, setSpaces] = useState<string[]>([client.space]);
+    [spaces, setSpaces] = useState<SpaceSummary[]>([{ space_id: client.space }]);
   const [modal, setModal] = useState<"" | "surface" | "create">(""),
     [createScope, setCreateScope] = useState<{ project: string; milestone?: string }>(),
     [newType, setNewType] = useState("task"),
@@ -275,8 +290,11 @@ function Shell({
     client
       .spaces()
       .then((data) => {
-        if (active)
-          setSpaces([...new Set([client.space, ...data.spaces.map((s) => s.space_id)])]);
+        if (!active) return;
+        const map = new Map<string, SpaceSummary>();
+        for (const s of data.spaces) map.set(s.space_id, s);
+        if (!map.has(client.space)) map.set(client.space, { space_id: client.space });
+        setSpaces([...map.values()]);
       })
       .catch((e) => {
         if (active) setError(String(e));
@@ -475,10 +493,23 @@ function Shell({
         content = <Timeline />;
         break;
       case "admin":
-        content = <OntologyExplorer selected={view.type} direction={view.direction} overview={view.overview}
-          onOverview={() => navigate({ view: { name: "admin", tool: "ontology", overview: true } }, { replace: false })}
-          onDirection={direction => navigate({ view: { ...view, direction } }, { replace: true })}
-          onSelect={(type, source) => navigate({ view: { ...view, type, direction: undefined, overview: undefined } }, { replace: false, state: source ? { ontologySource: source } : null })} />;
+        content = view.tool === "access" ? (
+          <div className="mx-auto w-full max-w-4xl px-4 py-6 desk:px-6">
+            <SpaceAccess
+              client={client}
+              currentSubject={
+                session.actor?.claims?.iss && session.actor?.claims?.sub
+                  ? `oidc:${String(session.actor.claims.iss)}|${String(session.actor.claims.sub)}`
+                  : undefined
+              }
+            />
+          </div>
+        ) : (
+          <OntologyExplorer selected={view.type} direction={view.direction} overview={view.overview}
+            onOverview={() => navigate({ view: { name: "admin", tool: "ontology", overview: true } }, { replace: false })}
+            onDirection={direction => navigate({ view: { ...view, direction } }, { replace: true })}
+            onSelect={(type, source) => navigate({ view: { ...view, type, direction: undefined, overview: undefined } }, { replace: false, state: source ? { ontologySource: source } : null })} />
+        );
         break;
       case "surface":
         if (!surface) content = <Empty>This surface no longer exists.</Empty>;
@@ -530,15 +561,31 @@ function Shell({
     </div>
   );
 
+  const currentSpaceInfo = spaces.find((s) => s.space_id === client.space);
+  const canManageSpaceAccess =
+    !client.demo &&
+    (currentSpaceInfo?.is_admin === true ||
+      session.principal_node?.fields?.role === "admin" ||
+      session.actor?.authentication_plugin === "builtin.anonymous_loopback");
+
   const workspaceTools = (touch: boolean) => (
     <div className="grid gap-0.5">
       <NavItem
         icon={<SlidersHorizontal />}
         label="Ontology"
-        active={view?.name === "admin"}
+        active={view?.name === "admin" && view.tool === "ontology"}
         className={touch ? "h-11 text-[15px]" : undefined}
         onClick={() => go({ name: "admin", tool: "ontology" })}
       />
+      {canManageSpaceAccess && (
+        <NavItem
+          icon={<Shield />}
+          label="Space access"
+          active={view?.name === "admin" && view.tool === "access"}
+          className={touch ? "h-11 text-[15px]" : undefined}
+          onClick={() => go({ name: "admin", tool: "access" })}
+        />
+      )}
       {surfaces.map((n) => (
         <NavItem
           key={n.id}
@@ -583,18 +630,52 @@ function Shell({
     </div>
   );
 
-  const spacePicker = (
-    <NativeSelect
-      aria-label="Space"
-      value={client.space}
-      wrapperClassName="min-w-0"
-      className="h-8 border-transparent bg-transparent pl-2 text-[13px] font-medium hover:bg-accent desk:h-8"
-      onChange={(e) => switchSpace(e.target.value)}
-    >
-      {spaces.map((s) => (
-        <option key={s}>{s}</option>
-      ))}
-    </NativeSelect>
+  const spacePicker = openSpaces || spaces.length > 1 ? (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <button
+          type="button"
+          aria-label="Space"
+          className="inline-flex h-8 min-w-0 flex-1 items-center justify-between gap-1.5 rounded-md px-2 text-left text-[13px] font-medium text-foreground transition-colors hover:bg-accent"
+        >
+          <span className="truncate">{currentSpaceInfo?.display_name || client.space}</span>
+          <ChevronsUpDown className="size-3.5 shrink-0 text-muted-foreground" />
+        </button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="start" className="min-w-52">
+        {spaces.map((s) => (
+          <DropdownMenuItem
+            key={s.space_id}
+            onSelect={() => {
+              if (s.space_id !== client.space) switchSpace(s.space_id);
+            }}
+          >
+            <Check
+              className={cn(
+                "size-3.5 shrink-0",
+                s.space_id === client.space ? "opacity-100" : "opacity-0",
+              )}
+            />
+            <span className="min-w-0 flex-1 truncate">
+              {s.display_name || s.space_id}
+            </span>
+          </DropdownMenuItem>
+        ))}
+        {openSpaces && (
+          <>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem onSelect={openSpaces}>
+              <Settings2 className="size-3.5 shrink-0 text-muted-foreground" />
+              Manage spaces
+            </DropdownMenuItem>
+          </>
+        )}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  ) : (
+    <span className="min-w-0 flex-1 truncate px-1 text-[13px] font-medium text-foreground">
+      {currentSpaceInfo?.display_name || client.space}
+    </span>
   );
 
   const { navigation } = shellLayout(graph?.ontology, desktop);
@@ -834,7 +915,7 @@ function Shell({
                     {plugins.includes("plug.schedules") && <NavItem icon={<CalendarClock />} label="Schedules" active={view?.name === "schedules"} onClick={() => go({name: "schedules"})} />}
                     <GroupLabel>Workspace tools</GroupLabel>
                     {workspaceTools(true)}
-                    {spaces.length > 1 && (
+                    {(spaces.length > 1 || openSpaces) && (
                       <>
                         <GroupLabel>Space</GroupLabel>
                         {spacePicker}
@@ -874,10 +955,29 @@ export default function App() {
   const [discovered, setDiscovered] = useState<string[]>([]);
   const [space, setSpace] = useState(query.get("space") || ""),
     [demo, setDemo] = useState(query.get("demo") === "1"),
+    [forceSpaceAuth, setForceSpaceAuth] = useState(false),
     [client, setClient] = useState<PlugClient | null>(null),
     [failure, setFailure] = useState("");
   const offline = useCallback(() => setDemo(true), []);
+  const fallbackToSpace = useCallback(() => setForceSpaceAuth(true), []);
+
   useEffect(() => {
+    const syncSpace = () => {
+      const params = new URLSearchParams(location.search);
+      setSpace(params.get("space") || "");
+      setDemo(params.get("demo") === "1");
+    };
+    window.addEventListener("popstate", syncSpace);
+    return () => window.removeEventListener("popstate", syncSpace);
+  }, []);
+
+  const inHostHub = !demo && !space && !forceSpaceAuth;
+
+  useEffect(() => {
+    if (inHostHub) {
+      setClient(null);
+      return;
+    }
     let active = true;
     setClient(null);
     setFailure("");
@@ -920,13 +1020,40 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [space, demo]);
-  const switchSpace = (id: string) => {
+  }, [space, demo, inHostHub]);
+
+  const switchSpace = useCallback((id: string) => {
     const url = new URL(location.href);
     url.searchParams.set("space", id);
-    history.replaceState(null, "", url);
+    url.hash = "";
+    history.pushState(null, "", url);
+    setForceSpaceAuth(false);
     setSpace(id);
-  };
+  }, []);
+
+  const openSpaces = useCallback(() => {
+    const url = new URL(location.href);
+    url.searchParams.delete("space");
+    url.hash = "";
+    history.pushState(null, "", url);
+    setForceSpaceAuth(false);
+    setSpace("");
+  }, []);
+
+  if (inHostHub) {
+    return (
+      <HostAuthGate offline={offline} fallbackToSpace={fallbackToSpace}>
+        {(hostSession, logout) => (
+          <SpacesHub
+            session={hostSession}
+            onSelectSpace={switchSpace}
+            onLogout={logout}
+          />
+        )}
+      </HostAuthGate>
+    );
+  }
+
   if (!client)
     return (
       <div className="flex h-dvh items-center justify-center text-[13px] text-muted-foreground">
@@ -940,9 +1067,16 @@ export default function App() {
       offline={offline}
       spaces={discovered}
       switchSpace={switchSpace}
+      openSpaces={demo ? undefined : openSpaces}
     >
       {(session, logout) => (
-        <Shell client={client} session={session} logout={logout} switchSpace={switchSpace} />
+        <Shell
+          client={client}
+          session={session}
+          logout={logout}
+          switchSpace={switchSpace}
+          openSpaces={demo ? undefined : openSpaces}
+        />
       )}
     </AuthGate>
   );

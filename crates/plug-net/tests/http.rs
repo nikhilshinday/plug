@@ -46,7 +46,7 @@ async fn csrf_rpc_envelope_loopback_and_discovery() {
         .unwrap();
     assert_eq!(
         found["spaces"][0],
-        json!({"space_id":"test-space","head_rev":0,"ontology_rev":1})
+        json!({"space_id":"test-space","head_rev":0,"ontology_rev":1,"is_admin":true})
     );
     assert_eq!(
         f.client

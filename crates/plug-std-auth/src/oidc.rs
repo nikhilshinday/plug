@@ -19,6 +19,7 @@ enum Keys {
 
 /// One trusted issuer and bearer audience, with static or rotating signing keys.
 pub struct OidcJwtAuthPlugin {
+    issuer: String,
     keys: Keys,
     validation: Validation,
     clock: Arc<dyn Clock>,
@@ -46,6 +47,7 @@ impl OidcJwtAuthPlugin {
             ));
         }
         Ok(Self {
+            issuer: issuer.to_owned(),
             keys: Keys::Static(key),
             validation: validation(issuer, audience, &[algorithm]),
             clock,
@@ -82,10 +84,15 @@ impl OidcJwtAuthPlugin {
             }
         };
         Ok(Self {
+            issuer: issuer.to_owned(),
             keys: Keys::Remote(Jwks::new(uri)?),
             validation: validation(issuer, audience, algorithms),
             clock,
         })
+    }
+
+    pub fn issuer(&self) -> &str {
+        &self.issuer
     }
 
     /// Browser ID tokens are issued to the relying party's client ID, which can

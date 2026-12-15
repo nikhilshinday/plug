@@ -38,6 +38,7 @@ pub struct Fixture {
     pub base: String,
     pub client: Client,
     pub doc: OntologyDocument,
+    pub app: plug_net::App,
     _dir: TempDir,
     server: tokio::task::JoinHandle<()>,
 }
@@ -55,10 +56,12 @@ impl Fixture {
         let app = Server::new(Arc::new(store), config).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let serve_app = app.clone();
         let server = tokio::spawn(async move {
             axum::serve(
                 listener,
-                app.router()
+                serve_app
+                    .router()
                     .into_make_service_with_connect_info::<SocketAddr>(),
             )
             .await
@@ -71,6 +74,7 @@ impl Fixture {
                 .build()
                 .unwrap(),
             doc: ontology(),
+            app,
             _dir: dir,
             server,
         }

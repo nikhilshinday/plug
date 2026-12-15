@@ -104,7 +104,25 @@ impl Fixture {
             .json(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
     }
     async fn rpc(&self, method: &str, params: Value) -> Value {
-        success(self.request(method, params)).await
+        for _ in 0..8 {
+            let envelope: Value = self
+                .request(method, params.clone())
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if envelope["error"]["data"]["code"] == "write_conflict" {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                continue;
+            }
+            assert_eq!(envelope.get("error"), None, "{envelope}");
+            return envelope["result"].clone();
+        }
+        panic!("rpc {method} stayed conflicted");
     }
     fn command(&self, plugin_id: &str, name: &str, params: Value) -> reqwest::RequestBuilder {
         self.request(

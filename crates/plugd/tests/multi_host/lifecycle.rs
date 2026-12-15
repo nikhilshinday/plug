@@ -525,8 +525,42 @@ async fn buildbetter_manager_receives_ready_work_and_spawns_scoped_worker_alongs
         json!({"changeset":{"ops":[link(&task, "in_project", &project)]}}),
     )
     .await;
+    let retry_command = |f: &Fixture, plugin_id: &str, name: &str, params: Value| {
+        let client = f.client.clone();
+        let url = f.url("rpc");
+        let plugin_id = plugin_id.to_owned();
+        let name = name.to_owned();
+        async move {
+            for _ in 0..8 {
+                let envelope: Value = client
+                    .post(&url)
+                    .header("Plug-RPC", "1")
+                    .json(&json!({
+                        "jsonrpc":"2.0",
+                        "id":1,
+                        "method":"plugin.command",
+                        "params":{"plugin_id":plugin_id,"name":name,"params":params}
+                    }))
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if envelope["error"]["data"]["code"] == "write_conflict" {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    continue;
+                }
+                assert_eq!(envelope.get("error"), None, "{envelope}");
+                return envelope["result"].clone();
+            }
+            panic!("plugin.command {plugin_id}.{name} stayed conflicted");
+        }
+    };
     f.client = manager_client.clone();
-    success(f.command("plug.work_dispatch", "dispatch.evaluate", json!({}))).await;
+    retry_command(&f, "plug.work_dispatch", "dispatch.evaluate", json!({})).await;
 
     let poll_url = f.url("plugins/plug.subscriptions/bridge/poll");
     let bridge_poll = |queued: Option<&str>| {
@@ -609,7 +643,7 @@ async fn buildbetter_manager_receives_ready_work_and_spawns_scoped_worker_alongs
     rejected(f.command(PLUGIN, "agent.spawn", worker_spec("worker", &other_project))).await;
 
     // Scoped worker spawn in managed project succeeds!
-    let spawned = success(f.command(PLUGIN, "agent.spawn", worker_spec("worker", &project))).await;
+    let spawned = retry_command(&f, PLUGIN, "agent.spawn", worker_spec("worker", &project)).await;
     let worker_node = spawned["agent_node_id"].clone();
     assert_eq!(spawned["status"], "pending");
 
@@ -646,7 +680,8 @@ async fn buildbetter_manager_receives_ready_work_and_spawns_scoped_worker_alongs
     rejected(f.command(PLUGIN, "agent.archive", json!({"agent_node_id":worker_node}))).await;
 
     // 4. Unified BridgeSource also delivers plug.schedules heartbeats to the same bridged manager.
-    success(f.command(
+    retry_command(
+        &f,
         "plug.schedules",
         "schedule.create",
         json!({
@@ -658,13 +693,14 @@ async fn buildbetter_manager_receives_ready_work_and_spawns_scoped_worker_alongs
             "prompt":"Run hourly review",
             "paused":true
         }),
-    ))
+    )
     .await;
-    success(f.command(
+    retry_command(
+        &f,
         "plug.schedules",
         "schedule.run_once",
         json!({"schedule_id":"mgr-heartbeat"}),
-    ))
+    )
     .await;
     let mut sched_delivery = Value::Null;
     for _ in 0..40 {

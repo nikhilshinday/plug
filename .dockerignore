@@ -1,0 +1,17 @@
+**
+!Cargo.toml
+!Cargo.lock
+!crates/
+!crates/**
+!ontologies/
+!ontologies/**
+!web/
+!web/plug-shell/
+!web/plug-shell/**
+**/target/
+**/node_modules/
+**/.git
+**/.qa/
+**/dist/
+**/.env*
+**/*.db*

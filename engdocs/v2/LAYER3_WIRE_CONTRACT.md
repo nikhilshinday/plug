@@ -83,7 +83,40 @@ Default bind: `127.0.0.1:7789` (configurable via `--listen` / `PLUG_LISTEN`; NEV
   - Body: `{ "assertion": PresenceAssertion, "create_session"?: bool }`
   - Verifies via `WebAuthnPresenceService` + `PrincipalAuthenticationDecorator`; if `create_session: true`, sets `plug_session` cookie and returns `{ "actor": ActorContext, "principal_node"?: Node, "verified": true }`.
 - `POST /v1/spaces/{space_id}/auth/logout` → clears `plug_session` cookie (`200 OK { "ok": true }`).
-- `GET /v1/spaces/{space_id}/auth/me` → returns `{ "authenticated": bool, "actor"?: ActorContext, "principal_node"?: Node }`.
+- `GET /v1/spaces/{space_id}/auth/me` returns `authenticated`, optional `actor` and `principal_node`. When browser OIDC is configured it also returns `oidc` on both authenticated and unauthenticated responses.
+
+#### Browser OIDC and bearer verification
+
+Configure one trusted issuer using a JSON file selected by `--oidc-config` or `PLUG_OIDC_CONFIG`. This example uses distinct audiences for the API and shell.
+
+```json
+{
+  "issuer": "https://identity.example/tenant",
+  "audience": "graph-api",
+  "allowed_algorithms": ["RS256", "ES256", "EdDSA"],
+  "browser": {
+    "client_id": "graph-shell",
+    "client_secret_env": "PLUG_OIDC_CLIENT_SECRET",
+    "display_name": "Organization SSO",
+    "scopes": ["openid", "profile", "email"]
+  }
+}
+```
+
+The existing `public_key_pem` option pins an RS256 key. With that option omitted, the verifier reads `jwks_uri` from the issuer's `/.well-known/openid-configuration` document or uses an explicit `jwks_uri` override. Discovery requires an exact issuer match. The verifier caches public signing keys by `kid` for five minutes and shares rate-limited refreshes across requests. `allowed_algorithms` defaults to the three asymmetric algorithms above for JWKS. OIDC endpoints require HTTPS, with HTTP available on `localhost`, `127.0.0.1`, and `[::1]` for development.
+
+The optional `browser` object enables these routes. Register the exact callback `{PLUG_ORIGIN}/v1/auth/oidc/callback` with the issuer. Configure `PLUG_RP_ID` for the shell host. The daemon discovers missing `authorization_endpoint` and `token_endpoint` values from the same metadata. Public clients omit both secret settings. Confidential clients may set either `client_secret_env` (read at startup) or `client_secret` for form-post client authentication. The default label is `SSO` and default scopes are `openid profile email`.
+
+- `auth/me` advertises `{"oidc":{"enabled":true,"display_name":"Organization SSO","login_url":"/v1/spaces/{space_id}/auth/oidc/start"}}`. Host-level `GET /v1/auth/me` advertises `{"oidc":{"enabled":true,"display_name":"Organization SSO","login_url":"/v1/auth/oidc/start"}}` along with `authenticated`, `subject`, `claims`, and `can_create_spaces` when a host-level session or bearer token is present. Without browser configuration, the `oidc` field is omitted and the OIDC routes return 404.
+- `GET /v1/auth/oidc/start?return_to=...&prompt=none&space=...` (host-level) and `GET /v1/spaces/{space_id}/auth/oidc/start?return_to=...&prompt=none` (space-scoped) return a 302 to the issuer with a random state, nonce and S256 PKCE challenge. Supplying `prompt=none` initiates a silent SSO check: when the IdP reports `login_required`, `interaction_required`, `consent_required`, or `account_selection_required`, the callback redirects cleanly to `return_to` with `sso_checked=1` and no `auth_error`. The optional return target accepts a local absolute path or hash fragment. A signed, HttpOnly, SameSite=Lax `plug_oidc_tx` cookie is scoped to the fixed callback path for ten minutes.
+- `GET /v1/auth/oidc/callback` clears the transaction cookie, checks its signature, expiry and state, and exchanges the code with its verifier. ID-token validation checks the signing key, issuer, client ID audience, nonce, expiration, optional not-before time and subject. The bearer verifier uses the separately configured API audience.
+- A host-level login issues a host-scoped `plug_session` for up to eight hours; every request to `/v1/spaces/{space_id}/*` dynamically resolves and rechecks the `builtin.oidc` principal binding in that space so cross-space isolation remains kernel-enforced. A space-scoped login requires a current binding in the selected space at callback time. Both cookies carry `Secure` on HTTPS origins. The session cookie uses `HttpOnly; SameSite=Strict; Path=/`. `POST /v1/auth/logout` revokes and clears the session without requiring a space ID.
+- Multi-space discovery and management:
+  - `GET /v1/spaces` returns only the spaces where the caller resolves to an authorized principal (including `space_id`, `head_rev`, `ontology_rev`, `is_admin`, and optional `display_name`, `principal_id`, `principal_name`, `principal_role`), plus top-level `can_create_spaces` when host-authenticated.
+  - `GET /v1/space-templates` lists built-in (`workspace`, `minimal`) and configured starter ontology templates (`--templates-dir` / `PLUG_TEMPLATES_DIR`).
+  - `POST /v1/spaces` (requires `Plug-RPC: 1` and host admin authorization via `space_admins` / `space_admin_roles` or loopback) creates a new space from a `template` or custom `ontology` and automatically creates and binds the creator's OIDC admin principal when the ontology declares an authenticatable principal type.
+  - `GET /v1/spaces/{space_id}/auth/bindings` (requires `SpaceAdmin` in that space) lists authenticatable principal types, principals, and current `std.principals` credential bindings along with the configured OIDC issuer so space admins can manage access via `tx.apply` and `std.principals` (`bind_credential` / `revoke_credential`).
+- A missing or forbidden binding on a space-scoped flow redirects to `/?space={space_id}&auth_error=not_authorized`. Issuer or token failures return `auth_error=idp_error`. A signed transaction with invalid state or expiry returns `auth_error=invalid_transaction`. A missing or unverifiable transaction cookie yields an authentication error.
 
 ### 1.6 Web Shell & Sandboxed Surface Bundle Hosting
 

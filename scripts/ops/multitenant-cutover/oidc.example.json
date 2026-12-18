@@ -1,0 +1,17 @@
+{
+  "issuer": "https://auth-staging.buildbetter.app/realms/buildbetter",
+  "audience": "plug-api",
+  "allowed_algorithms": ["RS256", "ES256", "EdDSA"],
+  "browser": {
+    "client_id": "plug-shell",
+    "client_secret_env": "PLUG_OIDC_CLIENT_SECRET",
+    "display_name": "BuildBetter",
+    "scopes": ["openid", "profile", "email"]
+  },
+  "space_admins": [
+    "REPLACE_WITH_KEYCLOAK_ADMIN_SUB"
+  ],
+  "space_admin_roles": [
+    "plug-admin"
+  ]
+}

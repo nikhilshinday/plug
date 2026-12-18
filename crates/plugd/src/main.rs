@@ -1,11 +1,11 @@
 mod extensions;
+mod oidc;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use clap::Parser;
-use jsonwebtoken::{Algorithm, DecodingKey};
 use plug_model::{ActorId, OntologyDocument, SpaceId};
 use plug_net::{Config, Server};
-use plug_plugin_api::{StorageDriver, SystemClock};
-use plug_std::auth::{OidcJwtAuthPlugin, PasskeyPublicKey, RegisteredPasskey};
+use plug_plugin_api::StorageDriver;
+use plug_std::auth::{PasskeyPublicKey, RegisteredPasskey};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -51,9 +51,21 @@ struct Args {
     /// Algorithms are Ed25519 and ES256. Register the subject's graph binding separately.
     #[arg(long, env = "PLUG_PASSKEYS_FILE")]
     passkeys_file: Option<PathBuf>,
-    /// Trusted RS256 issuer JSON with issuer, audience and public_key_pem.
+    /// Trusted OIDC issuer configuration (static PEM or JWKS, optional browser login).
     #[arg(long, env = "PLUG_OIDC_CONFIG")]
     oidc_config: Option<PathBuf>,
+    /// OIDC subjects (`oidc:{iss}|{sub}` or raw `sub`) allowed to create spaces via HTTP.
+    #[arg(long = "space-admin", env = "PLUG_SPACE_ADMINS", value_delimiter = ',')]
+    space_admins: Vec<String>,
+    /// OIDC role/group names allowed to create spaces via HTTP.
+    #[arg(long = "space-admin-role", env = "PLUG_SPACE_ADMIN_ROLES", value_delimiter = ',')]
+    space_admin_roles: Vec<String>,
+    /// Directory of extra `*.json` ontology starter templates offered when creating spaces.
+    #[arg(long, env = "PLUG_TEMPLATES_DIR")]
+    templates_dir: Option<PathBuf>,
+    /// Omit the space ID list from unauthenticated `/healthz` responses.
+    #[arg(long, env = "PLUG_HIDE_HEALTHZ_SPACES")]
+    hide_healthz_spaces: bool,
     #[command(flatten)]
     extensions: extensions::ExtensionOptions,
 }
@@ -91,13 +103,6 @@ fn passkeys(file: &Path) -> Result<BTreeMap<(SpaceId, String), RegisteredPasskey
     }
     Ok(map)
 }
-#[derive(Deserialize)]
-struct Oidc {
-    issuer: String,
-    audience: String,
-    public_key_pem: String,
-}
-
 async fn bootstrap(
     app: &Server,
     space: &str,
@@ -184,21 +189,29 @@ async fn run() -> Result<(), Failure> {
             .origin
             .unwrap_or_else(|| format!("http://localhost:{}", address.port())),
         rp_id: args.rp_id,
+        space_admins: args
+            .space_admins
+            .into_iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        space_admin_roles: args
+            .space_admin_roles
+            .into_iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        hide_healthz_spaces: args.hide_healthz_spaces,
         ..Default::default()
     };
+    if let Some(dir) = args.templates_dir {
+        cfg.space_templates = plug_net::load_templates_dir(&dir)?;
+    }
     if let Some(path) = args.passkeys_file {
         cfg.passkeys = passkeys(&path)?
     }
     if let Some(path) = args.oidc_config {
-        let p: Oidc = serde_json::from_reader(fs::File::open(path)?)?;
-        let verifier = OidcJwtAuthPlugin::new(
-            &p.issuer,
-            &p.audience,
-            Algorithm::RS256,
-            DecodingKey::from_rsa_pem(p.public_key_pem.as_bytes())?,
-            Arc::new(SystemClock),
-        )?;
-        cfg.bearer_verifiers.push(Arc::new(verifier));
+        oidc::configure(&path, &mut cfg).await?;
     }
     args.extensions.mount(&mut cfg)?;
     // The standard thread policy uses this server's complete read policy chain.

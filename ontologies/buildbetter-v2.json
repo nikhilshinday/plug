@@ -109,6 +109,9 @@
             "human_presence_capable": false,
             "active_when": "node.fields.active == true"
           }
+        },
+        {
+          "trait": "std.commentable"
         }
       ],
       "indexes": [
@@ -1336,6 +1339,11 @@
           "when": "(action == \"plugin_command\" && (command.plugin_id == \"std.threads\" && command.name in [\"thread.open\", \"thread.reply\"]) || action == \"create_node\" && node != null && node.type in [\"comment\", \"thread\"] || action == \"link_edge\" && edge.kind in [\"discusses\", \"in_thread\", \"replies_to\"]) && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && (p.type == \"agent\" && edge_count(p.id, \"in\", \"agent_manager\") == 0 && p.fields.role in [\"worker\", \"reviewer\"]))"
         },
         {
+          "id": "agent_direct_message_reply",
+          "effect": "permit",
+          "when": "has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && p.type == \"agent\" && ((action == \"plugin_command\" && command.plugin_id == \"std.threads\" && command.name == \"thread.reply\" && p.id in ancestors(command.params.thread_id, [\"discusses\"], 1)) || (action == \"create_node\" && node != null && node.type == \"comment\" && has(node.fields.thread_id) && p.id in ancestors(node.fields.thread_id, [\"discusses\"], 1)) || (action == \"link_edge\" && ((edge.kind == \"in_thread\" && p.id in ancestors(edge.to.value, [\"discusses\"], 1)) || (edge.kind == \"replies_to\" && p.id in ancestors(edge.to.value, [\"in_thread\", \"discusses\"], 2))))))"
+        },
+        {
           "id": "worker_graph",
           "effect": "permit",
           "when": "(action == \"create_node\" && (node == null || node.type == \"artifact\") || action == \"link_edge\" && edge.kind == \"attached_to\" || action == \"patch_node\" && node.type == \"task\" && changed_fields.all(f, f in [\"description\", \"labels\", \"state\"]) && (!(\"state\" in changed_fields) || (before.fields.state != node.fields.state && node.fields.state in [\"in_progress\", \"in_review\", \"blocked\", \"deferred\"]))) && has(actor.claims.principal_node_id) && [node_get(actor.claims.principal_node_id)].exists(p, p != null && p.fields.active && (p.type == \"agent\" && edge_count(p.id, \"in\", \"agent_manager\") == 0 && p.fields.role == \"worker\"))"
@@ -1626,6 +1634,27 @@
             "target": "thread"
           },
           "instruction": "The operator is reading Plug, not your runtime conversation. Read the delivery with `plug subscription inbox`, reply in Plug with `plug comment {reply} --body ...` (and refresh `status_note` via `plug project update {anchor} --status-note ...` if asked for a project update), then run `plug subscription ack {delivery_id}`."
+        },
+        {
+          "id": "agent-direct-message",
+          "label": "Agent direct message",
+          "watch": {
+            "node_types": [
+              "comment"
+            ],
+            "events": [
+              "create_node",
+              "link_edge"
+            ]
+          },
+          "when": "commit.principal_id != null && [node_get(commit.principal_id)].exists(p,p != null && p.type == \"human\" && p.fields.active) && ancestors(node.id,[\"in_thread\",\"discusses\"],2).exists(n,node_get(n).type == \"agent\" && node_get(n).fields.active) && anchor != null && has(anchor.role) && anchor.role == \"direct_message\"",
+          "coalesce_ms": 5000,
+          "sink": "agent",
+          "recipients_expr": "ancestors(node.id,[\"in_thread\",\"discusses\"],2).filter(n,node_get(n).type == \"agent\" && node_get(n).fields.active)",
+          "reply": {
+            "target": "thread"
+          },
+          "instruction": "Direct message from the operator in Plug (they are reading Plug, not your runtime conversation). Read the delivery with `plug subscription inbox`, reply in Plug with `plug comment {reply} --body ...`, then run `plug subscription ack {delivery_id}`."
         },
         {
           "id": "subproject-status-to-parent-manager",

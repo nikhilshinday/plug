@@ -377,8 +377,10 @@ export class Demo implements DemoTransport {
     this.link(id, "in_thread", thread);
     const target = this.data.edges.find(e => e.from === thread && e.kind === "discusses")?.to.value;
     const manager = this.data.edges.find(e => e.from === target && e.kind === "agent_manager")?.to.value;
-    const managerChat = (this.get(thread).fields.anchor as Fields | undefined)?.role === "manager_chat";
-    const recipients = Array.isArray(to) ? to : managerChat && manager ? [manager] : [];
+    const anchorRole = (this.get(thread).fields.anchor as Fields | undefined)?.role;
+    const managerChat = anchorRole === "manager_chat";
+    const directMessage = anchorRole === "direct_message";
+    const recipients = Array.isArray(to) ? to : managerChat && manager ? [manager] : directMessage && target ? [target] : [];
     for (const recipient of recipients) this.deliveries.push({delivery_id: randomId(), subscription_id: "demo-discussion",
       subscriber_id: recipient, thread_id: thread, node_ids: [id], at: Date.now(), status: "queued_in_sink", reason: "Preview delivery"});
     return id;

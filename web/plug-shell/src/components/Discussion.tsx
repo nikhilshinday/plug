@@ -76,15 +76,19 @@ export function DiscussionTimeline({
   node,
   discussion,
   managerChat = false,
+  chatRole,
   canAttach,
   canComment = true,
 }: {
   node: GraphNode;
   discussion: DiscussionResult;
   managerChat?: boolean;
+  chatRole?: "manager_chat" | "direct_message";
   canAttach: boolean;
   canComment?: boolean;
 }) {
+  const role = chatRole ?? (managerChat ? "manager_chat" : undefined);
+  const isChat = role !== undefined;
   const { graph, client, run, refresh, session } = useWork();
   const queue = useAttachments(client, canAttach ? node.id : undefined);
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
@@ -98,7 +102,7 @@ export function DiscussionTimeline({
   const recipients = settings.addressPrincipals ? draft.mentions.filter(m =>
     (!settings.types || settings.types.has(m.type)) && graph.ontology.node_types[m.type]?.compose?.some(t => t.trait === "std.principal")
   ).map(m => m.id) : [];
-  const delivery = useDiscussionChannel(node, managerChat, recipients);
+  const delivery = useDiscussionChannel(node, role ?? false, recipients);
   const setDraft = (value: Draft) => setDrafts((current) => ({ ...current, [draftId]: value }));
   const input = useRef<HTMLTextAreaElement>(null);
   const mentionAction = useRef<() => void>(null);
@@ -109,23 +113,24 @@ export function DiscussionTimeline({
   const [error, setError] = useState("");
   const pending = useRef<{ signature: string; key: string; thread?: string } | undefined>(undefined);
   const threads = (discussion.data?.threads ?? []).filter((t) => {
-    const manager = (t.fields.anchor as { role?: string } | undefined)?.role === "manager_chat";
-    return manager === managerChat;
+    const anchorRole = (t.fields.anchor as { role?: string } | undefined)?.role;
+    if (role) return anchorRole === role;
+    return anchorRole !== "manager_chat" && anchorRole !== "direct_message";
   });
   const receipts = useThreadDeliveries(threads.map(t => t.id));
   const open = threads.filter((t) => field(t, "status") === "open");
   const thread = threadId === undefined ? open[0] : open.find((t) => t.id === threadId);
   const ids = new Set(threads.map((t) => t.id));
   const comments = (discussion.data?.latest ?? []).filter(({ thread: t }) => ids.has(t.id));
-  const legacy = managerChat ? [] : related(graph, node, "attached_to", "in");
+  const legacy = isChat ? [] : related(graph, node, "attached_to", "in");
   const events = [
     ...comments.map(({ comment, thread }) => ({ node: comment, thread })),
     ...legacy.map((node) => ({ node, thread: undefined })),
   ].sort((a, b) => (a.node.created_at_ms ?? 0) - (b.node.created_at_ms ?? 0));
   const feed = useRef<HTMLOListElement>(null);
   useEffect(() => {
-    if (managerChat && feed.current) feed.current.scrollTop = feed.current.scrollHeight;
-  }, [managerChat, events.length]);
+    if (isChat && feed.current) feed.current.scrollTop = feed.current.scrollHeight;
+  }, [isChat, events.length]);
   useEffect(() => {
     if (posted && queue.files.every((f) => f.attached)) {
       queue.clear();
@@ -162,9 +167,9 @@ export function DiscussionTimeline({
           ? { thread_id: attempt.thread, body: message, ...(replyTo ? { reply_to_comment_id: replyTo } : {}) }
           : {
               target_id: node.id,
-              title: managerChat ? "Manager chat" : "Discussion",
+              title: role === "manager_chat" ? "Manager chat" : role === "direct_message" ? "Direct message" : "Discussion",
               initial_body: message,
-              ...(managerChat ? { anchor: { role: "manager_chat" } } : {}),
+              ...(role ? { anchor: { role } } : {}),
             };
         const result = await client.command(
           "std.threads",
@@ -217,7 +222,7 @@ export function DiscussionTimeline({
         void submit();
       }}
     >
-      {!replyTo && !managerChat && open.length > 0 && (
+      {!replyTo && !isChat && open.length > 0 && (
         <details className="composer-thread-options">
           <summary>Thread options</summary>
           <div className="mt-1 flex min-w-0 gap-2">
@@ -269,13 +274,15 @@ export function DiscussionTimeline({
               onDraft={setDraft}
               rows={2}
               className="min-h-0 resize-y rounded-none border-0 bg-transparent p-0 shadow-none focus-visible:ring-0 desk:text-[13px]"
-              aria-label={managerChat ? "Project message" : "Comment"}
+              aria-label={role === "direct_message" ? "Direct message" : role === "manager_chat" ? "Project message" : "Comment"}
               aria-description={settings.types?.size === 0 ? undefined : "Type @ to mention a person or graph node."}
               placeholder={
-                managerChat
+                isChat
                   ? delivery.recipient
                     ? "Message " + delivery.recipient + "…"
-                    : "Post to project discussion…"
+                    : role === "direct_message"
+                      ? "Message " + nameOf(node) + "…"
+                      : "Post to project discussion…"
                   : replyTo
                     ? "Write a reply…"
                     : "Leave a comment…"
@@ -292,7 +299,7 @@ export function DiscussionTimeline({
           )}
         </div>
         <div className="flex min-w-0 items-end justify-between gap-2">
-          {managerChat && canComment && settings.types?.size !== 0 && (
+          {isChat && canComment && settings.types?.size !== 0 && (
             <Button type="button" size="icon-sm" variant="ghost" aria-label="Mention a graph node" title="Mention a graph node"
               disabled={busy || posted} onClick={() => mentionAction.current?.()}><AtSign /></Button>
           )}
@@ -327,7 +334,7 @@ export function DiscussionTimeline({
                   (canComment && (discussion.status !== "ready" || delivery.blocked))
                 }
               >
-                {managerChat ? <ArrowUp /> : !canComment ? "Attach" : replyTo ? "Reply" : "Comment"}
+                {isChat ? <ArrowUp /> : !canComment ? "Attach" : replyTo ? "Reply" : "Comment"}
               </Button>
             )}
           </div>
@@ -344,7 +351,7 @@ export function DiscussionTimeline({
   // Keep each reply chain inside its original comment card, at one readable indent.
   const parents = new Map<string, string>();
   const replies = new Map<string, typeof events>();
-  if (!managerChat && discussion.data?.replyParents.size) {
+  if (!isChat && discussion.data?.replyParents.size) {
     const byId = new Map(events.map((e) => [e.node.id, e]));
     for (const event of events) {
       let root = event;
@@ -372,11 +379,11 @@ export function DiscussionTimeline({
       <CommentRow
         key={item.id}
         comment={item}
-        detail={!t ? "Attachment" : !managerChat && threads.length > 1 ? field(t, "title") : undefined}
+        detail={!t ? "Attachment" : !isChat && threads.length > 1 ? field(t, "title") : undefined}
         action={
           t &&
           canComment &&
-          !managerChat &&
+          !isChat &&
           field(t, "status") === "open" && (
             <Button
               type="button"
@@ -424,14 +431,14 @@ export function DiscussionTimeline({
   }
   return (
     <section
-      aria-label={managerChat ? "Project discussion" : "Discussion"}
-      className={managerChat ? "chat-layout" : "grid min-w-0 gap-3"}
+      aria-label={role === "direct_message" ? "Direct messages" : role === "manager_chat" ? "Project discussion" : "Discussion"}
+      className={isChat ? "chat-layout" : "grid min-w-0 gap-3"}
     >
-      {!managerChat && <h3 className="text-sm font-medium">Discussion</h3>}
+      {!isChat && <h3 className="text-sm font-medium">Discussion</h3>}
       {discussion.status === "error" && canComment && (
         <p
           role="alert"
-          className={`min-w-0 break-words rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive${managerChat ? " mx-4 mt-3" : ""}`}
+          className={`min-w-0 break-words rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive${isChat ? " mx-4 mt-3" : ""}`}
         >
           {discussion.error}{" "}
           <Button size="xs" variant="link" onClick={discussion.reload}>
@@ -441,8 +448,8 @@ export function DiscussionTimeline({
       )}
       <ol
         ref={feed}
-        className={managerChat ? "comment-list rail-thread" : "comment-list"}
-        aria-label={managerChat ? "Chat messages" : "Comments, oldest first"}
+        className={isChat ? "comment-list rail-thread" : "comment-list"}
+        aria-label={isChat ? "Chat messages" : "Comments, oldest first"}
       >
         {events.filter((e) => !parents.has(e.node.id)).map((e) => renderComment(e, replies.get(e.node.id)))}
         {!events.length && (
@@ -452,8 +459,8 @@ export function DiscussionTimeline({
         )}
       </ol>
       {!events.some((event) => event.node.id === replyTo) && (
-        <div className={managerChat ? "rail-composer" : "composer-row"}>
-          {!managerChat && <Avatar node={session.principal_node} fallback={session.actor?.id || "You"} size="md" />}
+        <div className={isChat ? "rail-composer" : "composer-row"}>
+          {!isChat && <Avatar node={session.principal_node} fallback={session.actor?.id || "You"} size="md" />}
           {composer}
         </div>
       )}

@@ -620,6 +620,7 @@ if [[ "$1" == "--json" && "$2" == "ls" ]]; then
     "name": "Archived Worker",
     "provider": "codex/gpt-5.4",
     "status": "closed",
+    "archivedAt": "2026-12-01T00:00:00.000Z",
     "cwd": "~/plugs",
     "workspaceId": "wks_old",
     "background": false,

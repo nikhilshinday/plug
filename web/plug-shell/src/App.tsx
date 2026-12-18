@@ -438,7 +438,12 @@ function Shell({
         </div>;
         break;
       case "agents":
-        content = plugins.includes("plug.agents") ? <AgentsView /> : <Empty>Agents are unavailable in this space.</Empty>;
+        content = plugins.includes("plug.agents") ? (
+          <AgentsView
+            selectedId={view.id}
+            onSelect={(id, opts) => navigate({ view: { name: "agents", ...(id ? { id } : {}) } }, opts)}
+          />
+        ) : <Empty>Agents are unavailable in this space.</Empty>;
         break;
       case "schedules":
         content = plugins.includes("plug.schedules") ? <SchedulesView /> : <Empty>Schedules are unavailable in this space.</Empty>;

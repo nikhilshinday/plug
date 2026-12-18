@@ -28,6 +28,7 @@ async function setup(hosts = [host], rows: object[] = [agent]) {
 
 it("round-trips the Agents route and keeps directory calls and controls behind discovery", async () => {
   expect(formatHash(parseHash("#/agents"))).toBe("#/agents");
+  expect(formatHash(parseHash("#/agents/astra"))).toBe("#/agents/astra");
   const w = await demoWork();
   const rpc = vi.spyOn(w.client, "rpc");
   const view = renderWork(w, <AgentsView />);
@@ -123,3 +124,55 @@ for (const label of ["Stop", "Archive"]) {
     expect(screen.getByText(label + " requested for Astra.")).toBeTruthy();
   });
 }
+
+it("opens a 1:1 DM chat rail for a commentable agent and sends a direct_message thread", async () => {
+  const w = await demoWork({ plugins: ["plug.agents", "plug.subscriptions"] });
+  const command = vi.spyOn(w.client, "command");
+  const origRpc = w.client.rpc.bind(w.client);
+  vi.spyOn(w.client, "rpc").mockImplementation(async (method, params) => {
+    if (method === "plugin.query" && (params as { plugin_id?: string }).plugin_id === "plug.agents") {
+      const { name } = params as { name: string };
+      if (name === "hosts") return { hosts: [host], can_spawn: true, can_manage: true, project_edge: "assigned" };
+      if (name === "directory") return { agents: [agent] };
+      if (name === "providers") return { providers: [{ id: "test", display_name: "Paseo" }] };
+      if (name === "presence") return { presence: [{ principal_id: "astra", host_id: "north", provider: "test", presence: "idle" }] };
+    }
+    return origRpc(method, params);
+  });
+  renderWork(w, <AgentsView />);
+  fireEvent.click(await screen.findByRole("button", { name: "Chat with Astra" }));
+  const rail = await screen.findByRole("complementary", { name: "Chat with Astra" });
+  expect(await within(rail).findByText(/Wakes Astra via Paseo on north/)).toBeTruthy();
+  const input = within(rail).getByLabelText("Direct message");
+  fireEvent.change(input, { target: { value: "Check status" } });
+  fireEvent.click(within(rail).getByRole("button", { name: "Send" }));
+  await waitFor(() => expect(command).toHaveBeenCalledWith(
+    "std.threads",
+    "thread.open",
+    expect.objectContaining({
+      target_id: "astra",
+      title: "Direct message",
+      anchor: { role: "direct_message" },
+      initial_body: "Check status",
+    }),
+    undefined,
+    expect.any(String),
+  ));
+  expect(await within(rail).findByText("Check status")).toBeTruthy();
+  fireEvent.click(within(rail).getByRole("button", { name: "Close chat" }));
+  await waitFor(() => expect(screen.queryByRole("complementary", { name: "Chat with Astra" })).toBeNull());
+});
+
+it("hides the Chat control when the space ontology does not mark agent commentable", async () => {
+  const w = await demoWork({ plugins: ["plug.agents"] });
+  w.graph.ontology.node_types.agent.compose = [{ trait: "std.principal", config: {} }];
+  vi.spyOn(w.client, "rpc").mockImplementation(async (_, params) => {
+    const { name } = params as { name: string };
+    if (name === "hosts") return { hosts: [host], can_spawn: true, can_manage: true, project_edge: "assigned" };
+    if (name === "directory") return { agents: [agent] };
+    throw new Error("Unexpected query");
+  });
+  renderWork(w, <AgentsView />);
+  await screen.findByText("Astra");
+  expect(screen.queryByRole("button", { name: "Chat with Astra" })).toBeNull();
+});

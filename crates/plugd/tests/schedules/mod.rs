@@ -543,6 +543,58 @@ esac
 }
 
 #[tokio::test]
+async fn scheduled_wake_queues_only_for_non_archived_closed_paseo_agents() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = tmp.path().join("paseo");
+    fs::write(
+        &fake,
+        r#"#!/bin/sh
+case "$1" in
+  --json) echo '[
+    {"id":"sleeping","status":"closed","archivedAt":null},
+    {"id":"archived","status":"closed","archivedAt":"2026-12-01T00:00:00.000Z"},
+    {"id":"broken","status":"error","archivedAt":null}
+  ]' ;;
+  workspace) echo '[]' ;;
+  send) echo "$1 $2 $3 $4 $5 $6 $7" >> "$0.log" ;;
+  *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut f = start(
+        tmp.path(),
+        &[
+            "--no-editorial-guard",
+            "--no-subscriptions",
+            "--paseo-bin",
+            fake.to_str().unwrap(),
+        ],
+    )
+    .await;
+    let admin = f.client.clone();
+    for handle in ["archived", "broken", "sleeping"] {
+        f.client = admin.clone();
+        let (target, owner) = principal(&f, handle, handle, "worker").await;
+        f.client = owner;
+        success(f.command(ID, "schedule.create", definition(handle, &target))).await;
+        success(f.command(ID, "schedule.run_once", params(handle))).await;
+        let runs = history(&f, handle, 1).await;
+        if handle == "sleeping" {
+            assert_eq!(runs[0]["status"], "delivered");
+        } else {
+            assert_eq!(runs[0]["status"], "unavailable", "{handle}");
+            assert_eq!(runs[0]["error"], "provider unavailable", "{handle}");
+        }
+    }
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("paseo.log")).unwrap(),
+        "send --no-wait --behavior queue --json sleeping --prompt\n"
+    );
+}
+
+#[tokio::test]
 async fn read_and_manage_grants_are_independent() {
     let tmp = tempfile::tempdir().unwrap();
     let mut doc = ontology();

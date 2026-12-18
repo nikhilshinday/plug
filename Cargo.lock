@@ -2257,6 +2257,7 @@ dependencies = [
  "plug-capability-api",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

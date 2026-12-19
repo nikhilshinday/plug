@@ -123,6 +123,84 @@ it("keeps Plug usable with no providers and hides rule controls without subscrip
   expect(screen.queryByRole("button", { name: "New rule" })).toBeNull();
 });
 
+it("shows possible links separately from the recipient link in global and project rules", async () => {
+  const w = await demoWork({ plugins: ["plug.subscriptions", "plug.agents"] });
+  const ontology = w.graph.ontology;
+  ontology.node_types.thread = { display_name: "Comment Thread", fields_schema: {} };
+  ontology.node_types.task.display_name = "Issue";
+  Object.assign(ontology.edge_types!, {
+    in_thread: { from_types: ["comment"], to_types: ["thread"] },
+    discusses: { from_types: ["thread"], to_traits: ["std.commentable"] },
+    parent_project: { from_types: ["project"], to_types: ["project"] },
+  });
+  ontology.plugins!["plug.shell"] = { version: 1, ontology_view: { relationship_labels: { in_project: "belongs to" } } };
+  const route = {
+    from: "node", along: ["in_thread", "discusses", "in_milestone", "in_project", "parent_project"],
+    recipient_edges: ["agent_manager"], levels: 1,
+  };
+  const rule = {
+    id: "activity", label: "Task activity", route, sink: "agent", coalesce_ms: 30000, max_per_hour: 20,
+    watch: { node_types: ["task", "comment", "milestone"], events: ["patch_node"] },
+  };
+  queries(w, () => ({ rules: [rule], subscriptions: [], providers: [provider] }));
+  const view = renderWork(w, <AutomationsView />);
+  const links = within(await screen.findByRole("list", { name: "Possible links" }));
+  const rows = links.getAllByRole("listitem");
+  expect(rows).toHaveLength(5);
+  expect(rows[0].textContent).toMatch(/Comment.*in thread.*Comment Thread/);
+  expect(rows[1].textContent).toMatch(/Comment Thread.*discusses/);
+  expect(within(rows[1]).getByText("Issue")).toBeTruthy();
+  expect(within(rows[1]).getByText("Project")).toBeTruthy();
+  expect(rows[2].textContent).toMatch(/Issue.*in milestone.*Milestone/);
+  expect(rows[3].textContent).toMatch(/Issue.*Milestone.*belongs to.*Project/);
+  expect(rows[4].textContent).toMatch(/Project.*parent project.*Project/);
+  const parent = within(rows[4]);
+  expect(parent.getByRole("link", { name: "Outgoing relationships from Project" }).getAttribute("href"))
+    .toBe("#/admin/ontology?type=project&direction=from");
+  expect(parent.getByRole("link", { name: "Incoming relationships to Project" }).getAttribute("href"))
+    .toBe("#/admin/ontology?type=project&direction=to");
+  expect(screen.getByRole("list", { name: "Recipient links" }).textContent).toMatch(/Project.*agent manager.*Agent/);
+  expect(screen.getByText(/nearest matching level/)).toBeTruthy();
+  expect(screen.getByText("Agent · Test provider")).toBeTruthy();
+  view.rerenderWork(w, <ProjectRulesPanel project={w.graph.byId.get("surfaces")!} />);
+  expect(await screen.findByText("belongs to")).toBeTruthy();
+});
+
+it("explains parent starts, multiple matching levels and undeclared links without inventing endpoints", async () => {
+  const w = await demoWork({ plugins: ["plug.subscriptions"] });
+  const rule = {
+    id: "parents", label: "Escalate", sink: "pull", coalesce_ms: 30000, max_per_hour: 20,
+    watch: { node_types: [], events: [] },
+    route: { from: "parents", along: ["missing_link"], recipient_edges: ["agent_manager", "owned_by"], levels: 2 },
+  };
+  queries(w, () => ({ rules: [], subscriptions: [rule] }));
+  renderWork(w, <AutomationsView />);
+  expect(await screen.findByText(/Skip the changed item/)).toBeTruthy();
+  expect(screen.getByText("missing link")).toBeTruthy();
+  expect(screen.getByText("Unknown source")).toBeTruthy();
+  expect(screen.getByText("Unknown target")).toBeTruthy();
+  expect(screen.getByText(/first 2 matching levels/)).toBeTruthy();
+  expect(within(screen.getByRole("list", { name: "Recipient links" })).getAllByRole("listitem")).toHaveLength(2);
+});
+
+it("shows only recipient links for a direct lookup and handles unrestricted source types", async () => {
+  const w = await demoWork({ plugins: ["plug.subscriptions"] });
+  w.graph.ontology.edge_types!.reviewer = { to_traits: ["std.principal"] };
+  const rule = {
+    id: "direct", label: "Notify reviewers", sink: "pull", coalesce_ms: 30000, max_per_hour: 20,
+    watch: { node_types: [], events: [] },
+    route: { from: "node", along: [], recipient_edges: ["reviewer"] },
+  };
+  queries(w, () => ({ rules: [rule], subscriptions: [] }));
+  renderWork(w, <AutomationsView />);
+  expect(await screen.findByText("Recipients on the changed item")).toBeTruthy();
+  expect(screen.queryByText("Possible links")).toBeNull();
+  const recipients = within(screen.getByRole("list", { name: "Recipient links" }));
+  expect(recipients.getByText("Any local type")).toBeTruthy();
+  expect(recipients.getByText("Human")).toBeTruthy();
+  expect(recipients.getByText("Agent")).toBeTruthy();
+});
+
 it("includes paused runtime rules, previews the draft separately, and writes the configured route", async () => {
   const w = await demoWork({ plugins: ["plug.subscriptions", "plug.agents"] });
   w.graph.ontology.plugins = {

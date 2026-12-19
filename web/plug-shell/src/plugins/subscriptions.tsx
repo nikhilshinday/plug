@@ -1,6 +1,7 @@
 import { Avatar } from "../components/Avatar";
 import { PrincipalPicker, principalOption } from "../components/PrincipalPicker";
-import { useRef, useState } from "react";
+import { Fragment, useRef, useState } from "react";
+import { ArrowRight, ChevronRight } from "lucide-react";
 import type { Fields, GraphNode } from "../api/types";
 import { randomId } from "../api/plugClient";
 import { Badge } from "../components/ui/badge";
@@ -15,7 +16,10 @@ import {
   DialogFooter,
 } from "../components/ui/dialog";
 import { projectFamily } from "../decisions";
-import { humanize, nameOf, projectsFor, relTime } from "../model";
+import { humanize, nameOf, projectsFor, relTime, typeLabel } from "../model";
+import { endpoint, object, relationshipLabel, type Direction } from "../ontology/schema";
+import { formatHash } from "../route";
+import { ontologyViewSettings } from "../shellManifest";
 import { useWork } from "../workspace";
 import { deliveryLabel, pluginQuery, providerFor, type DirectoryAgent, useAgentProviders, usePluginQuery, type DeliveryReceipt } from "./agents";
 
@@ -75,6 +79,90 @@ function NodeLink({ id, principal }: { id: string; principal?: boolean }) {
   );
 }
 
+// At each level the walker can follow any link in "along". Show each
+// declaration independently so array order doesn't imply a fixed path.
+function RuleRoute({ route, channel }: { route: Route; channel: string }) {
+  const { graph: { ontology }, project, milestone } = useWork();
+  const { relationships } = ontologyViewSettings(ontology);
+  const levels = route.levels ?? 1;
+  const parentsOnly = route.from === "parents";
+
+  function types(key: string, side: Direction) {
+    const declaration = ontology.edge_types?.[key];
+    if (!declaration) return <span>{side === "from" ? "Unknown source" : "Unknown target"}</span>;
+    const end = endpoint(ontology, object(declaration), side);
+    if (end.any) return <span>Any local type</span>;
+    if (!end.types.length) return <span>No matching type</span>;
+    return end.types.map((type, index) => {
+      const name = typeLabel(ontology, type);
+      const title = side === "from" ? `Outgoing relationships from ${name}` : `Incoming relationships to ${name}`;
+      return (
+        <Fragment key={type}>
+          {index > 0 && <span className="text-muted-foreground @max-3xl:sr-only"> or </span>}
+          <a
+            href={formatHash({ project, milestone, node: "", view: { name: "admin", tool: "ontology", type, direction: side } })}
+            title={title}
+            aria-label={title}
+            className="max-w-full rounded-md border border-border bg-muted px-1.5 py-1 font-medium hover:border-ring hover:underline @lg:px-2 @lg:py-0.5"
+          >
+            {name}
+          </a>
+        </Fragment>
+      );
+    });
+  }
+
+  function links(keys: string[], label: string) {
+    return (
+      <ul aria-label={label} className="grid gap-y-1.5">
+        {[...new Set(keys)].map((key) => (
+          <li key={key} className="grid grid-cols-3 items-center gap-1.5 @xs:grid-cols-[1fr_1fr_1.35fr] @lg:grid-cols-[11rem_10rem_minmax(0,1fr)]">
+            <div className="flex flex-wrap items-center gap-1 @lg:after:flex-1 @lg:after:border-t @lg:after:border-border-strong">
+              {types(key, "from")}
+            </div>
+            <div className="flex min-w-0 items-center gap-1 text-subtle-foreground">
+              <span>{relationshipLabel(key, relationships)}</span>
+              <span className="hidden flex-1 border-t border-border-strong @lg:block" />
+              <ArrowRight className="size-3.5 shrink-0 text-muted-foreground @lg:size-4" aria-hidden />
+            </div>
+            <div className="flex flex-wrap items-center gap-1">{types(key, "to")}</div>
+          </li>
+        ))}
+      </ul>
+    );
+  }
+
+  return (
+    <div className="@container grid gap-2 text-xs">
+      {route.along.length > 0 && (
+        <details open className="group">
+          <summary className="flex cursor-pointer list-none flex-wrap items-center gap-x-2 gap-y-1 py-1">
+            <span className="flex items-center gap-1 font-semibold">
+              <ChevronRight className="size-3.5 group-open:rotate-90" aria-hidden />
+              Possible links
+            </span>
+            <span className="text-muted-foreground">
+              {parentsOnly ? "Skip the changed item and start one link away." : "Check the changed item first, then follow any matching link."}
+            </span>
+          </summary>
+          <div className="pt-1.5">{links(route.along, "Possible links")}</div>
+        </details>
+      )}
+      <div className="grid gap-2 border-t border-border pt-2">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+          <span className="font-semibold">
+            {!route.along.length
+              ? parentsOnly ? "No parent links configured" : "Recipients on the changed item"
+              : levels === 1 ? "Recipients at the nearest matching level" : `Recipients at the first ${levels} matching levels`}
+          </span>
+          <span className="text-muted-foreground">{channel}</span>
+        </div>
+        {links(route.recipient_edges, "Recipient links")}
+      </div>
+    </div>
+  );
+}
+
 function RuleCard({
   rule,
   change,
@@ -88,7 +176,7 @@ function RuleCard({
 }) {
   const { graph } = useWork();
   const route = rule.route;
-  const types = rule.watch.node_types.map((t) => graph.ontology.node_types[t]?.display_name || humanize(t));
+  const types = rule.watch.node_types.map((t) => typeLabel(graph.ontology, t));
   const expression = rule.expr || rule.when || "true";
   const agentCondition = graph.ontology.plugins?.[plugin]?.agent_when;
   const condition =
@@ -106,7 +194,7 @@ function RuleCard({
         ? "Agent" + (providers.length ? " · " + providers.join(", ") : "")
         : humanize(rule.sink);
   return (
-    <li className="grid gap-2 rounded-lg border border-border bg-card p-3 text-sm">
+    <li className="grid min-w-0 grid-cols-1 gap-2 rounded-lg border border-border bg-card p-3 text-sm [overflow-wrap:anywhere]">
       <div className="flex flex-wrap items-center gap-2">
         <strong>{rule.label}</strong>
         <Badge tone={rule.paused ? "neutral" : "success"}>{rule.paused ? "Paused" : "Active"}</Badge>
@@ -116,21 +204,13 @@ function RuleCard({
         {rule.watch.events.map((e) => events[e] || humanize(e)).join(", ") || "Any change"}
         {condition && " · " + condition}
       </p>
-      <p className="text-muted-foreground">
-        {route ? (
-          <>
-            {route.from === "parents" ? "From the parent" : "From the changed node"} via{" "}
-            {route.along.map(humanize).join(" → ") || "this node"} → {route.recipient_edges.map(humanize).join(" or ")}
-          </>
-        ) : rule.subscriber_id ? (
-          <>
-            Notify <NodeLink principal id={rule.subscriber_id} />
-          </>
-        ) : (
-          "Recipients selected by the space rule"
-        )}{" "}
-        · {channel}
-      </p>
+      {route ? <RuleRoute route={route} channel={channel} /> : (
+        <p className="text-muted-foreground">
+          {rule.subscriber_id ? (
+            <>Notify <NodeLink principal id={rule.subscriber_id} /></>
+          ) : "Recipients selected by the space rule"} · {channel}
+        </p>
+      )}
       <p className="text-xs text-muted-foreground">
         {rule.anchor_id ? (
           <>

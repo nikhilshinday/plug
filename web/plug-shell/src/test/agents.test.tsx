@@ -125,7 +125,7 @@ for (const label of ["Stop", "Archive"]) {
   });
 }
 
-it("opens a 1:1 DM chat rail for a commentable agent and sends a direct_message thread", async () => {
+async function openChat() {
   const w = await demoWork({ plugins: ["plug.agents", "plug.subscriptions"] });
   const command = vi.spyOn(w.client, "command");
   const origRpc = w.client.rpc.bind(w.client);
@@ -139,9 +139,42 @@ it("opens a 1:1 DM chat rail for a commentable agent and sends a direct_message 
     }
     return origRpc(method, params);
   });
-  renderWork(w, <AgentsView />);
+  const view = renderWork(w, <AgentsView />);
   fireEvent.click(await screen.findByRole("button", { name: "Chat with Astra" }));
   const rail = await screen.findByRole("complementary", { name: "Chat with Astra" });
+  return { w, command, rail, ...view };
+}
+
+it("keeps chat beside the directory on narrow desktops and releases the width on mobile", async () => {
+  // A desktop with a wide navigation sidebar can have less than 768px left.
+  vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(700);
+  const { w, rail, rerenderWork } = await openChat();
+  const directory = screen.getByRole("region", { name: "Agents" });
+  expect(directory.nextElementSibling).toBe(rail);
+  expect(rail.parentElement?.classList.contains("workspace-body")).toBe(true);
+  const chat = within(rail);
+  const handle = chat.getByRole("separator", { name: "Resize agent chat" });
+  const draft = chat.getByLabelText("Direct message") as HTMLTextAreaElement;
+  fireEvent.change(draft, { target: { value: "Follow up" } });
+  expect(rail.style.width).toBe("350px");
+  fireEvent.keyDown(handle, { key: "ArrowLeft" });
+  expect(rail.style.width).toBe("366px");
+  fireEvent.click(chat.getByRole("button", { name: "Expand agent chat" }));
+  expect(rail.style.width).toBe(handle.getAttribute("aria-valuemax") + "px");
+  fireEvent.click(chat.getByRole("button", { name: "Restore agent chat width" }));
+  expect(rail.style.width).toBe("366px");
+
+  rerenderWork({ ...w, desktop: false });
+  expect(rail.style.width).toBe("");
+  expect(draft.value).toBe("Follow up");
+  fireEvent.click(chat.getByRole("button", { name: "Back to agents" }));
+  expect(screen.queryByRole("complementary", { name: "Chat with Astra" })).toBeNull();
+  expect(directory.isConnected).toBe(true);
+  localStorage.removeItem("plug.agentChat.width");
+});
+
+it("opens a 1:1 DM chat rail for a commentable agent and sends a direct_message thread", async () => {
+  const { command, rail } = await openChat();
   expect(await within(rail).findByText(/Wakes Astra via Paseo on north/)).toBeTruthy();
   const input = within(rail).getByLabelText("Direct message");
   fireEvent.change(input, { target: { value: "Check status" } });

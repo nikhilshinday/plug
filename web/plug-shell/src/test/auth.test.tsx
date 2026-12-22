@@ -1,7 +1,16 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { expect, it, vi } from "vitest";
-import { AuthGate, getAssertion, PasskeyStepUp } from "../components/AuthGate";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { AuthGate, HostAuthGate, getAssertion, PasskeyStepUp } from "../components/AuthGate";
 import { PlugClient, PlugError, decode64 } from "../api/plugClient";
+
+beforeEach(() => {
+  window.sessionStorage.clear();
+  history.replaceState(null, "", "/");
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 const actor = { id: "nikhil", authentication_plugin: "passkey" };
 const challenge = {
   space_id: "work",
@@ -170,4 +179,112 @@ it("returns an expired session to sign-in and handles expiry again after token l
   expect((await screen.findByRole("alert")).textContent).toContain("Invalid credential");
   login("fresh");
   await expire();
+});
+
+const browserLogin = {
+  enabled: true as const,
+  display_name: "Organization SSO",
+  login_url: "/v1/spaces/work/auth/oidc/start",
+};
+
+it("automatically checks silent SSO (prompt=none) on the login screen before showing manual login", async () => {
+  history.replaceState(null, "", "/?space=work#work/a?view=open");
+  const c = new PlugClient("work");
+  vi.spyOn(c, "me").mockResolvedValue({ authenticated: false, oidc: browserLogin });
+  const assign = vi.fn();
+  vi.stubGlobal("location", { ...location, assign });
+  render(<AuthGate client={c} offline={vi.fn()}>{() => null}</AuthGate>);
+  await waitFor(() =>
+    expect(assign).toHaveBeenCalledWith(
+      browserLogin.login_url + "?return_to=%23work%2Fa%3Fview%3Dopen&prompt=none",
+    ),
+  );
+  expect(await screen.findByText("Checking Organization SSO session…")).toBeTruthy();
+});
+
+it("shows clean login without error after sso_checked=1 and starts interactive SSO on click", async () => {
+  history.replaceState(null, "", "/?space=work&sso_checked=1#work/a?view=open");
+  const c = new PlugClient("work");
+  vi.spyOn(c, "me").mockResolvedValue({ authenticated: false, oidc: browserLogin });
+  const assign = vi.fn();
+  vi.stubGlobal("location", { ...location, assign });
+  render(<AuthGate client={c} offline={vi.fn()}>{() => null}</AuthGate>);
+  const btn = await screen.findByRole("button", { name: "Sign in with Organization SSO" });
+  expect(assign).not.toHaveBeenCalled();
+  expect(screen.queryByRole("alert")).toBeNull();
+  fireEvent.click(btn);
+  expect(assign).toHaveBeenCalledWith(browserLogin.login_url + "?return_to=%23work%2Fa%3Fview%3Dopen");
+  expect(screen.getByText("Passkey")).toBeTruthy();
+  expect(screen.getByText("Token / OIDC")).toBeTruthy();
+});
+
+it("does not bounce back into silent SSO after explicit Sign out", async () => {
+  const c = new PlugClient("work");
+  vi.spyOn(c, "me").mockResolvedValue({ authenticated: true, actor, oidc: browserLogin });
+  vi.spyOn(c, "logout").mockResolvedValue({ ok: true });
+  const assign = vi.fn();
+  vi.stubGlobal("location", { ...location, assign });
+  render(
+    <AuthGate client={c} offline={vi.fn()}>
+      {(_s, logout) => <button onClick={() => void logout()}>Sign out</button>}
+    </AuthGate>,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Sign out" }));
+  await screen.findByRole("button", { name: "Sign in with Organization SSO" });
+  expect(assign).not.toHaveBeenCalled();
+  expect(window.sessionStorage.getItem("plug.oidc.signed_out")).toBe("1");
+});
+
+it("HostAuthGate runs silent SSO on root and lands cleanly on sign-in when sso_checked=1", async () => {
+  const hostOidc = { enabled: true as const, display_name: "BuildBetter", login_url: "/v1/auth/oidc/start" };
+  const assign = vi.fn();
+  vi.stubGlobal("location", { ...location, assign });
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => Response.json({ authenticated: false, oidc: hostOidc })),
+  );
+  const { unmount } = render(
+    <HostAuthGate offline={vi.fn()} fallbackToSpace={vi.fn()}>
+      {() => <p>Hub</p>}
+    </HostAuthGate>,
+  );
+  await waitFor(() =>
+    expect(assign).toHaveBeenCalledWith("/v1/auth/oidc/start?return_to=&prompt=none"),
+  );
+  unmount();
+
+  assign.mockClear();
+  history.replaceState(null, "", "/?sso_checked=1");
+  vi.stubGlobal("location", { ...location, assign });
+  render(
+    <HostAuthGate offline={vi.fn()} fallbackToSpace={vi.fn()}>
+      {() => <p>Hub</p>}
+    </HostAuthGate>,
+  );
+  const btn = await screen.findByRole("button", { name: "Sign in with BuildBetter" });
+  expect(assign).not.toHaveBeenCalled();
+  fireEvent.click(btn);
+  expect(assign).toHaveBeenCalledWith("/v1/auth/oidc/start?return_to=");
+});
+
+it.each([
+  ["not_authorized", "Your account is not bound to a principal in this space. Ask a space admin to grant access."],
+  ["idp_error", "SSO sign-in failed. Please try again."],
+])("explains %s and removes only the error parameter without auto-retrying SSO", async (reason, message) => {
+  history.replaceState(null, "", "/?space=work&auth_error=" + reason + "#tasks");
+  const c = new PlugClient("work");
+  vi.spyOn(c, "me").mockResolvedValue({ authenticated: false, oidc: browserLogin });
+  render(<AuthGate client={c} offline={vi.fn()}>{() => null}</AuthGate>);
+  expect((await screen.findByRole("alert")).textContent).toBe(message);
+  expect(location.search + location.hash).toBe("?space=work#tasks");
+});
+
+it("keeps manual login when browser SSO is absent", async () => {
+  history.replaceState(null, "", "/?auth_error=idp_error");
+  const c = new PlugClient("work");
+  vi.spyOn(c, "me").mockResolvedValue({ authenticated: false });
+  render(<AuthGate client={c} offline={vi.fn()}>{() => null}</AuthGate>);
+  await screen.findByLabelText("Registered credential ID");
+  expect(screen.queryByRole("button", { name: /Sign in with/ })).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
 });

@@ -1,3 +1,5 @@
+pub(super) mod oidc;
+
 use super::*;
 use async_trait::async_trait;
 use axum::{
@@ -17,6 +19,7 @@ use ring::{
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::Mutex};
 
+const SESSION_TTL_MS: i64 = 8 * 60 * 60 * 1000;
 const BOOTSTRAP: &str = "plug.net.bootstrap";
 const KEYS: &str = "std.authentication.api_key";
 const RAW_PREFIX: &str = "~raw-";
@@ -239,10 +242,15 @@ fn base_request(space: &SpaceId, peer: SocketAddr) -> AuthenticationRequest {
 }
 
 fn cookie(headers: &HeaderMap) -> Result<Option<&str>, ApiError> {
+    named_cookie(headers, "plug_session")
+}
+
+fn named_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, ApiError> {
     let mut found = None;
     for raw in headers.get_all(header::COOKIE) {
         for pair in raw.to_str().map_err(|_| unauth())?.split(';') {
-            if let Some(("plug_session", v)) = pair.trim().split_once('=')
+            if let Some((k, v)) = pair.trim().split_once('=')
+                && k == name
                 && found.replace(v).is_some()
             {
                 return Err(unauth());
@@ -274,6 +282,13 @@ pub(super) fn assertion(headers: &HeaderMap) -> Result<Option<PresenceAssertion>
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) enum Login {
     Token(String),
+    Oidc {
+        subject: ActorId,
+        #[serde(default)]
+        principal: Option<ActorId>,
+        claims: serde_json::Map<String, Value>,
+        expires: i64,
+    },
     Passkey {
         subject: ActorId,
         principal: ActorId,
@@ -281,13 +296,22 @@ pub(super) enum Login {
     },
 }
 
+#[derive(Clone)]
+pub(super) struct HostIdentity {
+    pub(super) subject: ActorId,
+    pub(super) provider: String,
+    pub(super) claims: serde_json::Map<String, Value>,
+    pub(super) can_create_spaces: bool,
+    pub(super) scope: &'static str,
+}
+
 // Only used inside a request-specific decorator, after signature verification.
 // Never registered as an externally callable authentication provider.
-struct VerifiedPasskey(ActorContext);
+struct VerifiedSubject(ActorContext);
 #[async_trait]
-impl AuthenticationPlugin for VerifiedPasskey {
+impl AuthenticationPlugin for VerifiedSubject {
     fn id(&self) -> &str {
-        PRESENCE_ID
+        &self.0.authentication_plugin
     }
     async fn authenticate(
         &self,
@@ -300,12 +324,14 @@ impl AuthenticationPlugin for VerifiedPasskey {
 #[derive(Serialize, Deserialize)]
 struct Ticket {
     nonce: String,
-    space: SpaceId,
+    #[serde(default)]
+    space: Option<SpaceId>,
     expires: i64,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Session {
-    space: SpaceId,
+    #[serde(default)]
+    space: Option<SpaceId>,
     login: Login,
     actor: ActorId,
     expires: i64,
@@ -468,38 +494,89 @@ impl Sessions {
             .caveats
             .expires_at_ms
             .unwrap_or(i64::MAX)
-            .min(now + 8 * 60 * 60 * 1000);
+            .min(now + SESSION_TTL_MS);
         let ticket = Ticket {
             nonce: random::<32>()?,
-            space: space.clone(),
+            space: Some(space.clone()),
             expires,
         };
-        let payload = B64.encode(json!(ticket).to_string());
-        let tag = hmac::sign(&self.key, payload.as_bytes());
+        let signed = self.sign("", &ticket)?;
         self.update(|active| {
             active.insert(
                 ticket.nonce,
                 Session {
-                    space: space.clone(),
+                    space: Some(space.clone()),
                     login,
                     actor: actor.id.clone(),
                     expires,
                 },
             );
         })?;
+        Ok(signed)
+    }
+
+    fn issue_host(
+        &self,
+        subject: &ActorId,
+        expires: i64,
+        login: Login,
+    ) -> Result<String, ApiError> {
+        let now = SystemClock.now_ms();
+        let expires = expires.min(now + SESSION_TTL_MS);
+        let ticket = Ticket {
+            nonce: random::<32>()?,
+            space: None,
+            expires,
+        };
+        let signed = self.sign("", &ticket)?;
+        self.update(|active| {
+            active.insert(
+                ticket.nonce,
+                Session {
+                    space: None,
+                    login,
+                    actor: subject.clone(),
+                    expires,
+                },
+            );
+        })?;
+        Ok(signed)
+    }
+
+    fn sign(&self, domain: &str, value: &impl Serialize) -> Result<String, ApiError> {
+        let payload = B64.encode(serde_json::to_vec(value).map_err(|_| store_error())?);
+        let tag = hmac::sign(&self.key, format!("{domain}{payload}").as_bytes());
         Ok(format!("{payload}.{}", B64.encode(tag.as_ref())))
     }
-    fn ticket(&self, space: &SpaceId, value: &str) -> Result<Ticket, ApiError> {
+
+    fn open<T: serde::de::DeserializeOwned>(
+        &self,
+        domain: &str,
+        value: &str,
+    ) -> Result<T, ApiError> {
         let (payload, tag) = value.split_once('.').ok_or_else(unauth)?;
         hmac::verify(
             &self.key,
-            payload.as_bytes(),
+            format!("{domain}{payload}").as_bytes(),
             &B64.decode(tag).map_err(|_| unauth())?,
         )
         .map_err(|_| unauth())?;
-        let ticket: Ticket = serde_json::from_slice(&B64.decode(payload).map_err(|_| unauth())?)
-            .map_err(|_| unauth())?;
-        if &ticket.space != space || ticket.expires <= SystemClock.now_ms() {
+        serde_json::from_slice(&B64.decode(payload).map_err(|_| unauth())?).map_err(|_| unauth())
+    }
+
+    fn ticket(&self, space: &SpaceId, value: &str) -> Result<Ticket, ApiError> {
+        let ticket: Ticket = self.open("", value)?;
+        if ticket.space.as_ref().is_some_and(|s| s != space)
+            || ticket.expires <= SystemClock.now_ms()
+        {
+            return Err(unauth());
+        }
+        Ok(ticket)
+    }
+
+    fn any_ticket(&self, value: &str) -> Result<Ticket, ApiError> {
+        let ticket: Ticket = self.open("", value)?;
+        if ticket.expires <= SystemClock.now_ms() {
             return Err(unauth());
         }
         Ok(ticket)
@@ -514,7 +591,7 @@ impl Login {
         peer: SocketAddr,
     ) -> Result<ActorContext, ApiError> {
         let mut req = base_request(space, peer);
-        match self {
+        let (subject, principal, expires, plugin, claims) = match self {
             Self::Token(token) => {
                 req.bearer_token = Some(token.clone());
                 let mut actor = app.kernel.authenticate(&req).await?;
@@ -526,37 +603,72 @@ impl Login {
                         json!(Digest::of_bytes(prefix.as_bytes()).to_string()),
                     );
                 }
-                Ok(actor)
+                return Ok(actor);
             }
             Self::Passkey {
                 subject,
                 principal,
                 expires,
-            } => {
-                let raw = ActorContext {
-                    id: subject.clone(),
-                    authentication_plugin: PRESENCE_ID.into(),
-                    claims: Default::default(),
-                    caveats: TokenCaveats {
-                        allowed_spaces: Some(vec![space.clone()]),
-                        expires_at_ms: Some(*expires),
-                        ..Default::default()
-                    },
-                };
-                let chain = app
-                    .bundle
-                    .principal_auth_chain(vec![Arc::new(VerifiedPasskey(raw))]);
-                let a = run_authentication_chain(&[chain], &req, SystemClock.now_ms()).await?;
-                if &a.id != principal {
-                    return Err(unauth());
-                }
-                Ok(a)
+            } => (
+                subject,
+                Some(principal),
+                expires,
+                PRESENCE_ID,
+                Default::default(),
+            ),
+            Self::Oidc {
+                subject,
+                principal,
+                expires,
+                claims,
+            } => (
+                subject,
+                principal.as_ref(),
+                expires,
+                plug_std::auth::OIDC_ID,
+                claims.clone(),
+            ),
+        };
+        let raw = ActorContext {
+            id: subject.clone(),
+            authentication_plugin: plugin.into(),
+            claims,
+            caveats: TokenCaveats {
+                allowed_spaces: Some(vec![space.clone()]),
+                expires_at_ms: Some(*expires),
+                ..Default::default()
+            },
+        };
+        let actor = match app.bound_subject(&req, raw).await {
+            Err(e)
+                if plugin == plug_std::auth::OIDC_ID
+                    && matches!(e.code, ErrorCode::Forbidden | ErrorCode::NotFound) =>
+            {
+                return Err(unauth());
             }
+            result => result?,
+        };
+        if let Some(expected) = principal
+            && &actor.id != expected
+        {
+            return Err(unauth());
         }
+        Ok(actor)
     }
 }
 
 impl Server {
+    async fn bound_subject(
+        &self,
+        req: &AuthenticationRequest,
+        raw: ActorContext,
+    ) -> Result<ActorContext, ApiError> {
+        let chain = self
+            .bundle
+            .principal_auth_chain(vec![Arc::new(VerifiedSubject(raw))]);
+        run_authentication_chain(&[chain], req, SystemClock.now_ms()).await
+    }
+
     pub(super) async fn verify_presence(
         &self,
         space: &SpaceId,
@@ -608,11 +720,11 @@ impl Server {
                 .get(&t.nonce)
                 .cloned()
                 .ok_or_else(unauth)?;
-            if session.space != *space || session.expires != t.expires {
+            if session.space != t.space || session.expires != t.expires {
                 return Err(unauth());
             }
             let actor = session.login.authenticate(self, space, peer).await?;
-            if actor.id != session.actor {
+            if session.space.is_some() && actor.id != session.actor {
                 return Err(unauth());
             }
             return Ok(actor);
@@ -704,6 +816,174 @@ impl Server {
         Ok(body)
     }
 
+    fn session_cookie(
+        &self,
+        space: &SpaceId,
+        actor: &ActorContext,
+        login: Login,
+    ) -> Result<String, ApiError> {
+        let value = self.sessions.issue(space, actor, login)?;
+        let secure = if self.secure_cookie { "; Secure" } else { "" };
+        Ok(format!(
+            "plug_session={value}; HttpOnly; SameSite=Strict; Path=/{secure}"
+        ))
+    }
+
+    fn host_session_cookie(
+        &self,
+        subject: &ActorId,
+        expires: i64,
+        login: Login,
+    ) -> Result<String, ApiError> {
+        let value = self.sessions.issue_host(subject, expires, login)?;
+        let secure = if self.secure_cookie { "; Secure" } else { "" };
+        Ok(format!(
+            "plug_session={value}; HttpOnly; SameSite=Strict; Path=/{secure}"
+        ))
+    }
+
+    fn clear_session_cookie(&self) -> String {
+        let secure = if self.secure_cookie { "; Secure" } else { "" };
+        format!("plug_session=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/{secure}")
+    }
+
+    pub(super) fn can_create_spaces(
+        &self,
+        subject: &ActorId,
+        claims: &serde_json::Map<String, Value>,
+    ) -> bool {
+        if self.space_admins.iter().any(|allowed| {
+            allowed == subject.as_str()
+                || claims.get("sub").and_then(Value::as_str) == Some(allowed.as_str())
+        }) {
+            return true;
+        }
+        if !self.space_admin_roles.is_empty() {
+            let has_role = |arr: Option<&Value>| {
+                arr.and_then(Value::as_array).is_some_and(|items| {
+                    items.iter().filter_map(Value::as_str).any(|role| {
+                        self.space_admin_roles.iter().any(|r| r == role)
+                    })
+                })
+            };
+            if has_role(claims.get("roles"))
+                || has_role(claims.get("groups"))
+                || has_role(claims.get("realm_access").and_then(|v| v.get("roles")))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) async fn host_identity(
+        &self,
+        peer: SocketAddr,
+        h: &HeaderMap,
+    ) -> Result<Option<HostIdentity>, ApiError> {
+        if let Some(value) = cookie(h)? {
+            if let Ok(t) = self.sessions.any_ticket(value) {
+                let session = self
+                    .sessions
+                    .active
+                    .lock()
+                    .expect("sessions")
+                    .get(&t.nonce)
+                    .cloned();
+                if let Some(session) = session
+                    && session.space == t.space
+                    && session.expires == t.expires
+                    && session.expires > SystemClock.now_ms()
+                    && let Login::Oidc {
+                        subject, claims, ..
+                    } = session.login
+                {
+                    let can_create_spaces = self.can_create_spaces(&subject, &claims);
+                    return Ok(Some(HostIdentity {
+                        subject,
+                        provider: plug_std::auth::OIDC_ID.into(),
+                        claims,
+                        can_create_spaces,
+                        scope: if session.space.is_none() {
+                            "host"
+                        } else {
+                            "space"
+                        },
+                    }));
+                }
+            }
+            return Ok(None);
+        }
+        if let Some(raw) = one(h, "authorization")? {
+            if let Some((scheme, token)) = raw.split_once(' ')
+                && scheme.eq_ignore_ascii_case("bearer")
+                && !token.is_empty()
+                && !token.contains(char::is_whitespace)
+            {
+                let mut req = base_request(&SpaceId::parse("discovery")?, peer);
+                req.bearer_token = Some(token.into());
+                for verifier in &self.host_bearer_verifiers {
+                    if let AuthenticationOutcome::Authenticated(actor) =
+                        verifier.authenticate(&req).await?
+                    {
+                        let can_create_spaces = self.can_create_spaces(&actor.id, &actor.claims);
+                        return Ok(Some(HostIdentity {
+                            subject: actor.id,
+                            provider: actor.authentication_plugin.to_string(),
+                            claims: actor.claims,
+                            can_create_spaces,
+                            scope: "host",
+                        }));
+                    }
+                }
+            }
+            return Ok(None);
+        }
+        if self.allow_anonymous_loopback {
+            let mut req = base_request(&SpaceId::parse("discovery")?, peer);
+            if let Some(host) = one(h, "host")? {
+                req.headers.insert("host".into(), host.into());
+                req.headers.insert(
+                    "origin".into(),
+                    one(h, "origin")?
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("http://{host}")),
+                );
+            }
+            if let AuthenticationOutcome::Authenticated(actor) =
+                self.bundle.loopback_auth.authenticate(&req).await?
+            {
+                return Ok(Some(HostIdentity {
+                    subject: actor.id,
+                    provider: actor.authentication_plugin.to_string(),
+                    claims: actor.claims,
+                    can_create_spaces: true,
+                    scope: "host",
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) async fn check_space_admin(
+        &self,
+        actor: &ActorContext,
+        space: &SpaceId,
+    ) -> Result<(), ApiError> {
+        let reader = self.kernel.storage().snapshot(space).await?;
+        plug_kernel::auth::run_authorization_chain(
+            &self.authorization,
+            space,
+            actor,
+            AuthorizationAction::SpaceAdmin,
+            AuthorizationResource::Space,
+            reader.as_ref(),
+            SystemClock.now_ms(),
+            false,
+        )
+        .await
+    }
+
     fn session_response(
         &self,
         space: &SpaceId,
@@ -711,14 +991,10 @@ impl Server {
         login: Login,
         body: Value,
     ) -> Result<Response, ApiError> {
-        let value = self.sessions.issue(space, actor, login)?;
-        let secure = if self.secure_cookie { "; Secure" } else { "" };
+        let cookie = self.session_cookie(space, actor, login)?;
         Ok((
             [
-                (
-                    header::SET_COOKIE,
-                    format!("plug_session={value}; HttpOnly; SameSite=Strict; Path=/{secure}"),
-                ),
+                (header::SET_COOKIE, cookie),
                 (header::CACHE_CONTROL, "no-store".into()),
             ],
             Json(body),
@@ -760,13 +1036,134 @@ pub(super) async fn logout(
         })?;
     }
     Ok((
-        [(
-            header::SET_COOKIE,
-            "plug_session=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/",
-        )],
+        [(header::SET_COOKIE, app.clear_session_cookie())],
         Json(json!({"ok":true})),
     )
         .into_response())
+}
+
+pub(super) async fn host_logout(
+    State(app): State<App>,
+    h: HeaderMap,
+) -> Result<Response, HttpError> {
+    if let Some(v) = cookie(&h)?
+        && let Ok(t) = app.sessions.any_ticket(v)
+    {
+        app.sessions.update(|active| {
+            active.remove(&t.nonce);
+        })?;
+    }
+    Ok((
+        [(header::SET_COOKIE, app.clear_session_cookie())],
+        Json(json!({"ok":true})),
+    )
+        .into_response())
+}
+
+pub(super) async fn host_me(
+    State(app): State<App>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    h: HeaderMap,
+) -> Result<Json<Value>, HttpError> {
+    let mut body = match app.host_identity(peer, &h).await? {
+        Some(ident) => json!({
+            "authenticated": true,
+            "scope": ident.scope,
+            "subject": ident.subject,
+            "provider": ident.provider,
+            "claims": ident.claims,
+            "can_create_spaces": ident.can_create_spaces,
+        }),
+        None => json!({"authenticated": false}),
+    };
+    if let Some(browser) = &app.browser_oidc {
+        body["oidc"] = browser.host_discovery();
+    }
+    Ok(Json(body))
+}
+
+pub(super) async fn bindings(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    h: HeaderMap,
+) -> Result<Json<Value>, HttpError> {
+    let space = SpaceId::parse(id)?;
+    let actor = app.actor(&space, peer, &h).await?;
+    app.check_space_admin(&actor, &space).await?;
+    let reader = app.kernel.storage().snapshot(&space).await?;
+    let meta = reader.space_meta().await?;
+    let doc = reader
+        .get_ontology(meta.ontology_rev)
+        .await?
+        .ok_or_else(|| missing("unknown ontology"))?;
+    let mut principal_types = Vec::new();
+    let mut nodes = Vec::new();
+    for (key, def) in &doc.node_types {
+        let is_auth = def.compose.iter().any(|u| {
+            u.trait_key.as_str() == "std.principal"
+                && u.config
+                    .get("authenticatable")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+        });
+        if !is_auth {
+            continue;
+        }
+        principal_types.push(json!({
+            "node_type": key,
+            "display_name": def.display_name,
+            "fields_schema": def.fields_schema,
+        }));
+        let page = reader.scan_nodes(Some(key), None, 500).await?;
+        nodes.extend(page);
+    }
+    let rows = reader
+        .scan_plugin_state(
+            &"std.principals".into(),
+            b"[\"credential\",",
+            SystemClock.now_ms(),
+            2000,
+        )
+        .await?;
+    let mut by_node: std::collections::BTreeMap<NodeId, Vec<Value>> =
+        std::collections::BTreeMap::new();
+    for (k, v) in rows {
+        let Ok((kind, inner_plugin_id, actor_id)) =
+            serde_json::from_slice::<(String, String, ActorId)>(&k)
+        else {
+            continue;
+        };
+        if kind != "credential" {
+            continue;
+        }
+        let Ok(node_id) = serde_json::from_slice::<NodeId>(&v) else {
+            continue;
+        };
+        by_node.entry(node_id).or_default().push(json!({
+            "inner_plugin_id": inner_plugin_id,
+            "actor_id": actor_id,
+        }));
+    }
+    let mut principals = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let bound = by_node.remove(&node.id).unwrap_or_default();
+        principals.push(json!({
+            "node": node,
+            "bindings": bound,
+        }));
+    }
+    let orphan_bindings: Vec<Value> = by_node
+        .into_iter()
+        .map(|(node_id, list)| json!({"node_id": node_id, "bindings": list}))
+        .collect();
+    let issuer = app.browser_oidc.as_ref().map(|b| b.issuer());
+    Ok(Json(json!({
+        "issuer": issuer,
+        "principal_types": principal_types,
+        "principals": principals,
+        "orphan_bindings": orphan_bindings,
+    })))
 }
 
 pub(super) async fn me(
@@ -776,18 +1173,21 @@ pub(super) async fn me(
     h: HeaderMap,
 ) -> Result<Json<Value>, HttpError> {
     let s = SpaceId::parse(id)?;
-    let actor = match app.actor(&s, peer, &h).await {
-        Ok(a) => a,
+    let mut body = match app.actor(&s, peer, &h).await {
+        Ok(actor) if actor.authentication_plugin != "builtin.anonymous_loopback" => {
+            let mut body = app.who(&s, &actor).await?;
+            body["authenticated"] = json!(true);
+            body
+        }
+        Ok(_) => json!({"authenticated":false}),
         Err(e) if matches!(e.code, ErrorCode::Unauthenticated | ErrorCode::TokenExpired) => {
-            return Ok(Json(json!({"authenticated":false})));
+            json!({"authenticated":false})
         }
         Err(e) => return Err(e.into()),
     };
-    if actor.authentication_plugin == "builtin.anonymous_loopback" {
-        return Ok(Json(json!({"authenticated":false})));
+    if let Some(browser) = &app.browser_oidc {
+        body["oidc"] = browser.discovery(&s);
     }
-    let mut body = app.who(&s, &actor).await?;
-    body["authenticated"] = json!(true);
     Ok(Json(body))
 }
 
@@ -930,7 +1330,7 @@ mod session_store_tests {
             Session {
                 login: Login::Token("fixture".into()),
                 actor: ActorId::anonymous(),
-                space: SpaceId::parse("test").unwrap(),
+                space: Some(SpaceId::parse("test").unwrap()),
                 expires: 0,
             },
         );

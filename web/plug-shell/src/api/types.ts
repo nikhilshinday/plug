@@ -23,8 +23,67 @@ export interface Actor {
 }
 export interface Session {
   authenticated?: boolean;
+  oidc?: { enabled: false } | { enabled: true; display_name: string; login_url: string };
   actor?: Actor;
   principal_node?: GraphNode;
+}
+export interface HostSession {
+  authenticated: boolean;
+  scope?: "host" | "space";
+  subject?: string;
+  provider?: string;
+  claims?: Fields;
+  can_create_spaces?: boolean;
+  oidc?: { enabled: false } | { enabled: true; display_name: string; login_url: string };
+}
+export interface SpaceSummary {
+  space_id: string;
+  head_rev?: number;
+  ontology_rev?: number;
+  display_name?: string;
+  principal_id?: string;
+  principal_name?: string;
+  principal_role?: string;
+  is_admin?: boolean;
+}
+export interface SpaceTemplateSummary {
+  id: string;
+  name: string;
+  description: string;
+  built_in: boolean;
+  node_types: string[];
+}
+export interface CreateSpaceInput {
+  space_id: string;
+  template?: string;
+  ontology?: Ontology;
+  creator_name?: string;
+  creator_handle?: string;
+  creator_email?: string;
+}
+export interface CreateSpaceResult {
+  space: SpaceMeta;
+  creator_principal_id?: string | null;
+  warning?: string | null;
+}
+export interface SpaceBinding {
+  inner_plugin_id: string;
+  actor_id: string;
+}
+export interface SpacePrincipalEntry {
+  node: GraphNode;
+  bindings: SpaceBinding[];
+}
+export interface SpacePrincipalType {
+  node_type: string;
+  display_name: string;
+  fields_schema: ObjectSchema;
+}
+export interface SpaceBindingsResponse {
+  issuer?: string | null;
+  principal_types: SpacePrincipalType[];
+  principals: SpacePrincipalEntry[];
+  orphan_bindings?: { node_id: string; bindings: SpaceBinding[] }[];
 }
 export interface Lease {
   node_id: string;

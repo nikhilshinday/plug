@@ -279,3 +279,65 @@ async fn oidc_accepts_pinned_rsa_and_ed25519_signatures() {
         ));
     }
 }
+
+#[test]
+fn oidc_endpoints_require_https_outside_loopback() {
+    for uri in [
+        "https://identity.example/keys",
+        "http://localhost:9000/keys",
+        "http://127.0.0.1/keys",
+        "http://[::1]/keys",
+    ] {
+        assert!(oidc_endpoint(uri).is_ok());
+    }
+    for uri in [
+        "http://identity.example",
+        "http://localhost.example/keys",
+        "file:///keys",
+        "https://u:p@identity.example",
+        "https://identity.example/#fragment",
+    ] {
+        assert!(oidc_endpoint(uri).is_err());
+    }
+}
+
+#[tokio::test]
+async fn static_browser_id_tokens_check_nonce_and_authorized_party() {
+    let secret = b"0123456789abcdef0123456789abcdef";
+    let plugin = OidcJwtAuthPlugin::new(
+        "issuer",
+        "api",
+        Algorithm::HS256,
+        DecodingKey::from_secret(secret),
+        Arc::new(SimClock::new(100_000)),
+    )
+    .unwrap();
+    let mut claims = json!({"iss":"issuer","aud":["client","other"],"azp":"client","sub":"user","exp":101,"nonce":"nonce"});
+    let token = jwt(&claims, secret);
+    assert!(
+        plugin
+            .verify_id_token(&token, "client", "nonce")
+            .await
+            .is_ok()
+    );
+    assert!(
+        plugin
+            .verify_id_token(&token, "client", "other")
+            .await
+            .is_err()
+    );
+    claims.as_object_mut().unwrap().remove("azp");
+    assert!(
+        plugin
+            .verify_id_token(&jwt(&claims, secret), "client", "nonce")
+            .await
+            .is_err()
+    );
+    claims["azp"] = json!("other");
+    assert!(
+        plugin
+            .verify_id_token(&jwt(&claims, secret), "client", "nonce")
+            .await
+            .is_err()
+    );
+}

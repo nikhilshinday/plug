@@ -20,6 +20,7 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tower-http = { version = "0.6", features = ["fs"] }
+url = "2"
 
 [dev-dependencies]
 jsonwebtoken.workspace = true

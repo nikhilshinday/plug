@@ -699,3 +699,75 @@ async fn project_status_and_milestone_updates_follow_management_grants() {
             .await,
     );
 }
+
+#[tokio::test]
+async fn agent_direct_message_threads_allow_self_reply_across_roles() {
+    let f = Fixture::new().await;
+    let admin = &f.actors["admin"];
+    let coord = &f.actors["coordinator"];
+    let worker = &f.actors["worker"];
+    let observer = &f.actors["observer"];
+    let root = f.create(coord, "project", json!({"name": "Root"})).await;
+    f.tx(coord, vec![link(root, "agent_manager", f.id("worker"))])
+        .await
+        .unwrap();
+
+    let open_dm = |target: NodeId| {
+        f.cmd(
+            admin,
+            "std.threads",
+            "thread.open",
+            json!({
+                "target_id": target,
+                "title": "Direct message",
+                "anchor": {"role": "direct_message"},
+                "initial_body": "Status check"
+            }),
+        )
+    };
+    let worker_dm = open_dm(f.id("worker")).await.unwrap();
+    let worker_thread = worker_dm
+        .results
+        .iter()
+        .find(|r| r.temp_key.as_deref() == Some("$thread"))
+        .unwrap()
+        .node_id
+        .unwrap();
+    let observer_dm = open_dm(f.id("observer")).await.unwrap();
+    let observer_thread = observer_dm
+        .results
+        .iter()
+        .find(|r| r.temp_key.as_deref() == Some("$thread"))
+        .unwrap()
+        .node_id
+        .unwrap();
+
+    // Project-managing worker and read-only observer can each reply in their own DM thread.
+    f.cmd(
+        worker,
+        "std.threads",
+        "thread.reply",
+        json!({"thread_id": worker_thread, "body": "On it"}),
+    )
+    .await
+    .unwrap();
+    f.cmd(
+        observer,
+        "std.threads",
+        "thread.reply",
+        json!({"thread_id": observer_thread, "body": "Observed"}),
+    )
+    .await
+    .unwrap();
+
+    // Observer cannot reply in another agent's DM thread.
+    denied(
+        f.cmd(
+            observer,
+            "std.threads",
+            "thread.reply",
+            json!({"thread_id": worker_thread, "body": "Hijack"}),
+        )
+        .await,
+    );
+}

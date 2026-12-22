@@ -1,4 +1,5 @@
-import { Avatar } from "./Avatar";
+import { ActorAvatar, Avatar } from "./Avatar";
+import { ChatMessage } from "./ChatMessage";
 import { CommentRow } from "./CommentRow";
 import { useEffect, useRef, useState } from "react";
 import * as Popover from "@radix-ui/react-popover";
@@ -7,7 +8,7 @@ import { PlugError, randomId } from "../api/plugClient";
 import type { GraphNode } from "../api/types";
 import { useAttachments } from "../hooks/useAttachments";
 import type { useDiscussion } from "../hooks/useDiscussion";
-import { authorName, field, nameOf, related } from "../model";
+import { authorName, field, nameOf, principalFor, related } from "../model";
 import { useDiscussionChannel, useThreadDeliveries, MessageDeliveryStrip } from "../plugins/agents";
 import { useWork } from "../workspace";
 import { AttachmentQueue } from "./AttachmentQueue";
@@ -80,6 +81,7 @@ export function DiscussionTimeline({
   canAttach,
   canComment = true,
   inline = false,
+  hideHeading = false,
 }: {
   node: GraphNode;
   discussion: DiscussionResult;
@@ -88,6 +90,7 @@ export function DiscussionTimeline({
   canAttach: boolean;
   canComment?: boolean;
   inline?: boolean;
+  hideHeading?: boolean;
 }) {
   const role = chatRole ?? (managerChat ? "manager_chat" : undefined);
   const isChat = role !== undefined;
@@ -301,7 +304,7 @@ export function DiscussionTimeline({
         </div>
         <div className="flex min-w-0 items-end justify-between gap-2">
           {isChat && canComment && settings.types?.size !== 0 && (
-            <Button type="button" size="icon-sm" variant="ghost" aria-label="Mention a graph node" title="Mention a graph node"
+            <Button type="button" size="icon-sm" className="size-11 desk:size-9" variant="ghost" aria-label="Mention a graph node" title="Mention a graph node"
               disabled={busy || posted} onClick={() => mentionAction.current?.()}><AtSign /></Button>
           )}
           {canAttach && <AttachmentQueue compact queue={queue} disabled={busy} locked={posted} />}
@@ -326,7 +329,7 @@ export function DiscussionTimeline({
                 size="sm"
                 variant="secondary"
                 aria-label={canComment ? "Send" : "Attach"}
-                className="min-h-8"
+                className={isChat ? "size-11 desk:size-9" : "min-h-8"}
                 disabled={
                   busy ||
                   (Boolean(replyTo) && !thread) ||
@@ -376,6 +379,30 @@ export function DiscussionTimeline({
     { node: item, thread: t }: (typeof events)[number],
     children: typeof events = [],
   ): React.ReactNode {
+    const content = t ? (
+      <>
+        <Markdown>{field(item, "body")}</Markdown>
+        {(discussion.data?.attachments.get(item.id) ?? []).map((f) => (
+          <Artifact
+            key={f.id}
+            node={f}
+            inline={!field(item, "body").includes("plug:blob/" + field(f, "blob_digest"))}
+          />
+        ))}
+        <MessageDeliveryStrip receipts={receipts.filter(r => r.thread_id === t.id && r.node_ids.includes(item.id))} />
+      </>
+    ) : (
+      <Artifact node={item} />
+    );
+    if (role === "direct_message") {
+      const actor = item.created_by;
+      const mine = Boolean(actor && (actor === session.actor?.id ||
+        (session.principal_node && principalFor(graph, actor)?.id === session.principal_node.id)));
+      return <ChatMessage key={item.id} author={authorName(graph, actor)} time={item.created_at_ms}
+        portrait={<ActorAvatar actor={actor} decorative />} alignEnd={mine}>
+        {content}
+      </ChatMessage>;
+    }
     return (
       <CommentRow
         key={item.id}
@@ -412,21 +439,7 @@ export function DiscussionTimeline({
         }
         reply={replyTo === item.id ? composer : undefined}
       >
-        {t ? (
-          <>
-            <Markdown>{field(item, "body")}</Markdown>
-            {(discussion.data?.attachments.get(item.id) ?? []).map((f) => (
-              <Artifact
-                key={f.id}
-                node={f}
-                inline={!field(item, "body").includes("plug:blob/" + field(f, "blob_digest"))}
-              />
-            ))}
-            <MessageDeliveryStrip receipts={receipts.filter(r => r.thread_id === t.id && r.node_ids.includes(item.id))} />
-          </>
-        ) : (
-          <Artifact node={item} />
-        )}
+        {content}
       </CommentRow>
     );
   }
@@ -435,7 +448,7 @@ export function DiscussionTimeline({
       aria-label={role === "direct_message" ? "Direct messages" : role === "manager_chat" ? "Project discussion" : "Discussion"}
       className={rail ? "chat-layout" : "grid min-w-0 gap-3"}
     >
-      {!isChat && <h3 className="text-sm font-medium">Discussion</h3>}
+      {!isChat && !hideHeading && <h3 className="text-sm font-medium">Discussion</h3>}
       {discussion.status === "error" && (canComment || isChat) && (
         <p
           role="alert"

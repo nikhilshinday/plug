@@ -25,7 +25,8 @@ export function Avatar({ node, fallback, identity, agent, full, wrap, size = "sm
     .trim()
     .split(/[\s_./:-]+/u)
     .filter(Boolean);
-  const first = (s = "") => Array.from(s)[0] ?? "";
+  // A role prefix like "[Advisor]" should contribute an A, not a bracket.
+  const first = (s = "") => Array.from(s.replace(/^\p{P}+/u, ""))[0] ?? "";
   const initials =
     (first(words[0]) + (words.length > 1 ? first(words.at(-1)) : "")).toLocaleUpperCase() || "?";
   const id = node?.id ?? identity ?? name;

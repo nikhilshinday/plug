@@ -177,6 +177,7 @@ it("keeps chat beside the directory on narrow desktops and releases the width on
   expect(rail.style.width).toBe("366px");
   fireEvent.click(chat.getByRole("button", { name: "Expand agent chat" }));
   expect(rail.style.width).toBe(handle.getAttribute("aria-valuemax") + "px");
+  expect(700 - Number(handle.getAttribute("aria-valuemax"))).toBeGreaterThanOrEqual(260);
   fireEvent.click(chat.getByRole("button", { name: "Restore agent chat width" }));
   expect(rail.style.width).toBe("366px");
 
@@ -191,7 +192,10 @@ it("keeps chat beside the directory on narrow desktops and releases the width on
 
 it("opens a 1:1 DM chat rail for a commentable agent and sends a direct_message thread", async () => {
   const { command, rail } = await openChat();
-  expect(await within(rail).findByText(/Wakes Astra via Paseo on north/)).toBeTruthy();
+  expect(await within(rail).findByText("Wakes this agent via Paseo. Replies appear here.")).toBeTruthy();
+  const target = within(rail).getByRole("button", { name: /Message target.*Astra.*north/ });
+  expect(target.textContent).toContain("Astra");
+  expect(target.querySelector(".truncate")).toBeNull();
   const input = within(rail).getByLabelText("Direct message");
   fireEvent.change(input, { target: { value: "Check status" } });
   fireEvent.click(within(rail).getByRole("button", { name: "Send" }));
@@ -273,11 +277,23 @@ it("groups renamed binding fields from the ontology and separates graph messages
   expect(page).not.toHaveBeenCalled();
   const draft = screen.getByLabelText("Direct message") as HTMLTextAreaElement;
   fireEvent.change(draft, { target: { value: "Unsent" } });
+  vi.spyOn(Element.prototype, "scrollHeight", "get").mockReturnValue(900);
+  vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(300);
   fireEvent.click(screen.getByRole("button", { name: "Orbit history" }));
   expect(await screen.findByText("Latest")).toBeTruthy();
+  const history = screen.getByRole("list", { name: "User and assistant messages" }).parentElement!;
+  expect(history.scrollTop).toBe(900);
+  fireEvent.click(screen.getByRole("button", { name: "Top" }));
+  expect(history.scrollTop).toBe(0);
+  fireEvent.scroll(history);
   fireEvent.click(screen.getByRole("button", { name: "Load earlier messages" }));
   expect(await screen.findByText("First")).toBeTruthy();
-  expect(screen.getByRole("region", { name: "Orbit history" }).textContent).toMatch(/First.*Latest/);
+  expect(history.scrollTop).toBe(0);
+  fireEvent.click(screen.getByRole("button", { name: "Latest" }));
+  expect(history.scrollTop).toBe(900);
+  const transcript = within(screen.getByRole("region", { name: "Orbit history" }));
+  expect(transcript.getByRole("list", { name: "User and assistant messages" }).textContent).toMatch(/First.*Latest/);
+  expect(transcript.getByText("Read-only · 2 messages")).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Discussion" }));
   expect(await screen.findByText("General comment")).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Plug messages" }));
@@ -293,11 +309,110 @@ it("groups renamed binding fields from the ontology and separates graph messages
   expect(screen.getByLabelText("Comment")).toBeTruthy();
 });
 
-it("uses the same columns before and after expanding a phone connection", async () => {
-  vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(320);
+it.each([[320, 3], [232, 2], [768, 4]])("aligns the expanded connection with the %ipx directory", async (width, count) => {
+  vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(width);
   await setup();
   await toggleConnection();
   const table = screen.getByRole("table") as HTMLTableElement;
-  expect(Array.from(table.rows).map(row => Array.from(row.cells).reduce((n, cell) => n + cell.colSpan, 0))).toEqual([2, 2, 2]);
+  const profile = within(table).getByRole("button", { name: "Astra" });
+  expect(profile.getAttribute("aria-description")).toBe(count === 4 ? "Worker" : "Worker · Busy");
+  expect(within(table).getByRole("button", { name: "Orbit connection for Astra" }).getAttribute("aria-description")).toBe("Studio · north");
+  expect(Array.from(table.rows).map(row => Array.from(row.cells).reduce((n, cell) => n + cell.colSpan, 0))).toEqual([count, count, count]);
+  expect(within(table).queryByRole("columnheader", { name: "Connection" }) !== null).toBe(count >= 3);
   expect(screen.getByText("worker-1")).toBeTruthy();
+});
+
+it("names the host in the connection column and keeps the route distinct from agent presence", async () => {
+  await setup([host], [
+    { ...agent, host_id: "north", presence: "offline" },
+    { ...agent, principal_id: "cody", host_id: "east", runtime_agent_id: "worker-2" },
+    { ...agent, principal_id: null, name: "Local", host_id: undefined, runtime_agent_id: "worker-3" },
+    { ...agent, principal_id: null, name: "Pending", host_id: undefined, runtime_agent_id: undefined },
+  ]);
+  for (const [name, route] of [["Astra", "Studio"], ["Cody", "east"], ["Local", "Plug server"], ["Pending", "Awaiting binding"]]) {
+    const row = (await screen.findByText(name)).closest("tr")!;
+    expect(within(row).getByRole("button", { name: "Orbit connection for " + name }).textContent).toContain(route);
+  }
+  expect(screen.getByText("Offline")).toBeTruthy();
+  await toggleConnection();
+  expect(screen.getByText("Connected")).toBeTruthy();
+  expect(screen.getByText("Offline")).toBeTruthy();
+});
+
+it("shows directed graph links before opening runtime details, including for agents without a binding", async () => {
+  const w = await demoWork({ plugins: ["plug.agents"] });
+  w.graph.ontology.plugins!["plug.agents"] = { bindings: [] };
+  w.graph.ontology.plugins!["plug.shell"] = {
+    version: 1, ontology_view: { relationship_labels: { agent_manager: "managed by", delegated_by: "reports to" } },
+  };
+  const node = w.graph.byId.get("astra")!;
+  w.graph.outgoing.set(node.id, [
+    { from: node.id, kind: "delegated_by", to: { kind: "local", value: "mira" }, props: {} },
+    { from: node.id, kind: "external", to: { kind: "external", value: "mira" }, props: {} },
+  ]);
+  renderWork(w, <Detail node={node} />);
+  const links = within(await screen.findByRole("list", { name: "Relationships" }));
+  const outgoing = links.getByRole("button", { name: "Astra reports to Mira" });
+  expect(outgoing.closest("details")?.open).toBe(true);
+  expect(links.getByRole("button", { name: "Web surfaces managed by Astra" })).toBeTruthy();
+  expect(links.queryByText("external")).toBeNull();
+  expect(screen.queryByText(/ connection$/)).toBeNull();
+  fireEvent.click(outgoing);
+  expect(w.inspect).toHaveBeenCalledWith(w.graph.byId.get("mira"), { follow: true });
+});
+
+it("explains when session sharing is off without querying the host", async () => {
+  const w = await demoWork({ plugins: ["plug.agents"] });
+  const node = w.graph.byId.get("astra")!;
+  w.graph.ontology.plugins!["plug.agents"] = {
+    bindings: [{ node_types: ["agent"], id_field: "handle", provider: "orbit" }],
+  };
+  node.fields.handle = "studio/job";
+  const rpc = vi.spyOn(w.client, "rpc");
+  renderWork(w, <Detail node={node} />);
+  fireEvent.click(screen.getByRole("button", { name: "Orbit history" }));
+  expect(screen.getByText(/history sharing is off in this space/)).toBeTruthy();
+  expect(screen.getByText(/The host must also share this session with you/)).toBeTruthy();
+  expect(screen.getByText("Record history")).toBeTruthy();
+  expect(rpc.mock.calls.some(([method, params]) =>
+    method === "plugin.query" && (params as {name?: string}).name === "conversation")).toBe(false);
+  fireEvent.click(screen.getByRole("button", { name: "Plug messages" }));
+  expect(screen.getByLabelText("Direct message")).toBeTruthy();
+});
+
+it("uses the space's relationship label in the linked project and its picker", async () => {
+  const w = await demoWork();
+  w.graph.ontology.plugins!["plug.shell"] = {
+    version: 1, ontology_view: { relationship_labels: { agent_manager: "managed by" } },
+  };
+  renderWork(w, <Detail node={w.graph.byId.get("surfaces")!} />);
+  const picker = screen.getByRole("combobox", { name: "Relationship type" });
+  expect(within(picker).getByRole("option", { name: "Managed by" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Remove Managed by Astra" })).toBeTruthy();
+  expect((screen.getByRole("button", { name: "Add relationship" }) as HTMLButtonElement).disabled).toBe(true);
+});
+
+it("uses custom binding titles, values and bracketed initials in the directory", async () => {
+  const { w, rerenderWork } = await setup();
+  w.graph.ontology.plugins!["plug.agents"] = {
+    bindings: [{ node_types: ["agent"], id_field: "external_id", provider: "test", runtime_fields: ["engine", "quota", "paused", "constructor"] }],
+  };
+  w.graph.ontology.node_types.agent.fields_schema = {
+    allOf: [{ properties: { engine: { type: "string", title: "Execution engine" } } }],
+  };
+  const node = w.graph.byId.get("astra")!;
+  Object.assign(node.fields, { name: "[Advisor] Design review", engine: "Night sky", quota: 0, paused: false, external_id: "north/worker-1" });
+  rerenderWork({ ...w });
+  const identity = await screen.findByRole("button", { name: "[Advisor] Design review" });
+  expect(within(identity).getByText("AR")).toBeTruthy();
+  fireEvent.change(screen.getByLabelText("Search agents"), { target: { value: "Night sky" } });
+  expect(screen.queryByText("Night sky")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Orbit connection for [Advisor] Design review" }));
+  expect(screen.getByText("Execution engine")).toBeTruthy();
+  expect(screen.getByText("Night sky")).toBeTruthy();
+  expect(screen.getByText("0")).toBeTruthy();
+  expect(screen.getByText("false")).toBeTruthy();
+  expect(screen.queryByText("Constructor")).toBeNull();
+  expect(screen.queryByText("small")).toBeNull();
+  expect(screen.queryByText("north/worker-1")).toBeNull();
 });

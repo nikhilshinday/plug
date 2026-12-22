@@ -63,6 +63,21 @@ it("opens Detail from the hash and jumps from its banner into Decisions", async 
   expect(await screen.findByRole("article", { name: "Verify session cookie boundaries" })).toBeTruthy();
 });
 
+it("returns from a linked record to the same agent, draft and relationship", async () => {
+  await boot("/?demo=1#/agents?node=astra");
+  const input = await screen.findByLabelText("Direct message");
+  fireEvent.change(input, { target: { value: "Still drafting" } });
+  const edge = screen.getByRole("button", { name: /Web surfaces .* Astra/ });
+  fireEvent.click(edge);
+  expect(location.hash).toBe("#/agents?node=surfaces");
+  const back = await screen.findByRole("button", { name: "Back to Astra" });
+  expect(screen.queryByRole("textbox", { name: "Direct message" })).toBeNull();
+  fireEvent.click(back);
+  await waitFor(() => expect(location.hash).toBe("#/agents?node=astra"));
+  expect((await screen.findByLabelText("Direct message") as HTMLTextAreaElement).value).toBe("Still drafting");
+  await waitFor(() => expect(document.activeElement).toBe(edge));
+});
+
 it("organizes projects and subprojects hierarchically with expandable milestones and tasks", async () => {
   await boot("/?demo=1#/work/list");
   const nav = screen.getByRole("navigation", { name: "Workspace" });

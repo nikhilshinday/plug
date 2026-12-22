@@ -22,6 +22,7 @@ import {
   apply,
   authorName,
   field,
+  flatten,
   humanize,
   indexedAliases,
   linkOp,
@@ -44,6 +45,8 @@ import { Label, NativeSelect } from "../components/ui/input";
 import { Markdown } from "../components/ui/markdown";
 import { Textarea } from "../components/ui/textarea";
 import { useWork } from "../workspace";
+import { relationshipLabel } from "../ontology/schema";
+import { ontologyViewSettings } from "../shellManifest";
 import { agentBinding } from "../plugins/agentBinding";
 import { AgentConversations, AgentProfile } from "../plugins/agentProfile";
 import SchemaForm from "./SchemaForm";
@@ -93,7 +96,9 @@ function Description({
   fieldKey: string;
   rich: boolean;
 }) {
-  const { client, run } = useWork();
+  const { client, graph, run } = useWork();
+  const schema = graph.ontology.node_types[node.node_type]?.fields_schema;
+  const label = flatten(schema ?? {}).properties?.[fieldKey]?.title || humanize(fieldKey);
   const [edit, setEdit] = useState(false),
     [busy, setBusy] = useState(false),
     [draft, setDraft] = useState("");
@@ -165,7 +170,7 @@ function Description({
   return (
     <section className="grid min-w-0 grid-cols-1 gap-2.5">
       <div className="flex items-center gap-2">
-        <SectionLabel>{humanize(fieldKey)}</SectionLabel>
+        <SectionLabel>{label}</SectionLabel>
         {!edit && (
           <Button variant="ghost" size="xs" className="ml-auto" onClick={() => void begin()} disabled={busy}>
             <Pencil className="size-3.5" />
@@ -188,7 +193,7 @@ function Description({
             <span className="ml-auto self-center text-xs text-muted-foreground">Markdown</span>
           </div>
           <Textarea
-            aria-label={humanize(fieldKey)}
+            aria-label={label}
             ref={area}
             value={draft}
             onChange={(e) => change(e.target.value)}
@@ -243,7 +248,7 @@ function Description({
       ) : text ? (
         <Markdown className="text-[15px] desk:text-sm">{text}</Markdown>
       ) : (
-        <p className="text-[13px] text-muted-foreground">No {fieldKey} yet.</p>
+        <p className="text-[13px] text-muted-foreground">No {label.toLowerCase()} yet.</p>
       )}
     </section>
   );
@@ -257,6 +262,8 @@ interface DetailProps {
 
 function Relations({ node, onOpenGraph }: DetailProps) {
   const { graph, client, run } = useWork();
+  const labels = ontologyViewSettings(graph.ontology).relationships;
+  const label = (key: string) => humanize(relationshipLabel(key, labels));
   const allowed: Record<string, string[]> = {
     owned_by: ["human", "agent"],
     in_milestone: ["milestone"],
@@ -282,7 +289,7 @@ function Relations({ node, onOpenGraph }: DetailProps) {
     && n.id !== node.id && !current.some(c => c.id === n.id));
   const pickingPrincipal = allowed[kind].every(type => type === "human" || type === "agent");
   return (
-    <section className="grid min-w-0 grid-cols-1 gap-2.5">
+    <section className="@container grid min-w-0 grid-cols-1 gap-2.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <SectionLabel>Relationships</SectionLabel>
         <Button asChild variant="ghost" size="xs">
@@ -298,14 +305,14 @@ function Relations({ node, onOpenGraph }: DetailProps) {
         <ul className="grid gap-1">
           {links.map(([k, n]) => (
             <li key={k + n.id} className="flex min-h-9 items-center gap-2 rounded-md px-1 text-[13px]">
-              <span className="w-24 shrink-0 text-muted-foreground">{humanize(k)}</span>
+              <span className="w-24 shrink-0 text-muted-foreground wrap-anywhere">{label(k)}</span>
               <strong className="min-w-0 flex-1 truncate font-medium text-foreground">
                 {n.node_type === "agent" || n.node_type === "human" ? <Avatar node={n} full /> : nameOf(n)}
               </strong>
               <Button
                 variant="ghost"
                 size="icon-sm"
-                aria-label={"Remove " + k + " " + nameOf(n)}
+                aria-label={"Remove " + label(k) + " " + nameOf(n)}
                 onClick={() => void run(() => apply(client, [linkOp(node.id, k, n.id, true)]))}
               >
                 <X className="size-3.5" />
@@ -315,7 +322,7 @@ function Relations({ node, onOpenGraph }: DetailProps) {
         </ul>
       )}
       <form
-        className="flex flex-wrap gap-2"
+        className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-start gap-2 @md:grid-cols-[11rem_minmax(0,1fr)_auto]"
         onSubmit={async (e) => {
           e.preventDefault();
           if (!target) return;
@@ -327,7 +334,8 @@ function Relations({ node, onOpenGraph }: DetailProps) {
       >
         <NativeSelect
           aria-label="Relationship type"
-          wrapperClassName="w-36"
+          wrapperClassName="col-span-full @md:col-span-1"
+          className="max-desk:h-11"
           value={kind}
           onChange={(e) => {
             setKind(e.target.value);
@@ -336,21 +344,21 @@ function Relations({ node, onOpenGraph }: DetailProps) {
         >
           {kinds.map((k) => (
             <option key={k} value={k}>
-              {humanize(k)}
+              {label(k)}
             </option>
           ))}
         </NativeSelect>
         {pickingPrincipal ? (
-          <PrincipalPicker label="Related node" empty="Select person or agent…" value={target}
-            onChange={setTarget} options={candidates.map(principalOption)} className="min-w-40 flex-1" />
+          <PrincipalPicker label="Related node" empty="Select person or agent…" value={target} wrap
+            onChange={setTarget} options={candidates.map(principalOption)} className="desk:min-h-9" />
         ) : (
-          <NativeSelect aria-label="Related node" wrapperClassName="min-w-40 flex-1" required
+          <NativeSelect aria-label="Related node" className="max-desk:h-11" required
             value={target} onChange={e => setTarget(e.target.value)}>
             <option value="">Select node…</option>
             {candidates.map(n => <option value={n.id} key={n.id}>{nameOf(n)}</option>)}
           </NativeSelect>
         )}
-        <Button type="submit" variant="secondary" size="icon" className="size-10 desk:size-9" aria-label="Add relationship">
+        <Button type="submit" variant="secondary" size="icon-touch" className="desk:size-9" disabled={!target} aria-label="Add relationship">
           <Plus className="size-4" />
         </Button>
       </form>
@@ -382,8 +390,13 @@ export default function Detail({ node, onOpenGraph }: DetailProps) {
   const policies = graph.ontology.plugins?.["std.obligations"]?.policies as
     | Record<string, Fields>
     | undefined;
+  const heading = (
+    <h2 className="break-words text-[20px] leading-tight font-semibold tracking-[-0.015em] desk:text-[21px]">
+      {agent || node.node_type === "agent" || node.node_type === "human" ? <Avatar node={node} agent={!!binding || node.node_type === "agent"} size="md" full wrap /> : nameOf(node)}
+    </h2>
+  );
   return (
-    <div className={agent ? "grid min-w-0 w-full grid-cols-1 gap-4" : "grid min-w-0 w-full grid-cols-1 gap-6"}>
+    <div className={agent ? "grid min-w-0 w-full grid-cols-1 gap-3" : "grid min-w-0 w-full grid-cols-1 gap-6"}>
       {pending.map((o) => (
         <Callout key={o.id} tone="attention" icon={<Hand />} role="note">
           <strong className="font-semibold">Decision needed</strong>
@@ -402,8 +415,9 @@ export default function Detail({ node, onOpenGraph }: DetailProps) {
           )}
         </Callout>
       ))}
-      <header className="grid min-w-0 grid-cols-1 gap-2.5">
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+      <header className={agent ? "grid min-w-0 grid-cols-1" : "grid min-w-0 grid-cols-1 gap-2.5"}>
+        {agent && heading}
+        <div className={"flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground" + (agent ? " pl-8" : "")}>
           {!agent && <Ticket>{ticket(node)}</Ticket>}
           <span>{!agent && "· "}{type?.display_name || humanize(node.node_type)}</span>
           {agent && field(node, "role") && <span>· {humanize(field(node, "role"))}</span>}
@@ -414,14 +428,12 @@ export default function Detail({ node, onOpenGraph }: DetailProps) {
             </span>
           ))}
           {canAttach && <FilesPopover files={files} />}
-          <Button variant="ghost" size="xs" className="ml-auto" onClick={() => setEditing(!editing)}>
+          <Button variant="ghost" size="xs" className={agent ? "ml-auto max-desk:min-h-11" : "ml-auto"} onClick={() => setEditing(!editing)}>
             <Pencil className="size-3.5" />
             {editing ? "Close fields" : "Edit fields"}
           </Button>
         </div>
-        <h2 className="break-words text-[20px] leading-tight font-semibold tracking-[-0.015em] desk:text-[21px]">
-          {agent || node.node_type === "agent" || node.node_type === "human" ? <Avatar node={node} agent={!!binding || node.node_type === "agent"} size="md" full wrap /> : nameOf(node)}
-        </h2>
+        {!agent && heading}
         {(!agent || field(node, "state")) && <div className="flex flex-wrap items-center gap-3">
           <StateBadge state={field(node, "state")} className="text-[13px]" />
           {node.node_type === "task" && (
@@ -449,7 +461,7 @@ export default function Detail({ node, onOpenGraph }: DetailProps) {
       {agent && canComment && <AgentConversations key={JSON.stringify([client.space, session.actor?.id, node.id])}
         node={node} discussion={discussion} details canAttach={canAttach} active={node.fields.active !== false} />}
       <Suspense fallback={null}>
-        <NodeHistoryPanel nodeId={node.id} client={client} graph={graph} headRev={headRev} onInspectNode={inspect} />
+        <NodeHistoryPanel label={agent ? "Record history" : undefined} nodeId={node.id} client={client} graph={graph} headRev={headRev} onInspectNode={inspect} />
       </Suspense>
       {traits.includes("std.claimable") && (
         <section className="grid gap-2.5">

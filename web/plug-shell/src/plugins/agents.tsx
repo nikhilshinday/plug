@@ -606,7 +606,7 @@ function hostLabel(h: Host) {
 function AgentChat({ node, row, host, onClose }: {
   node: GraphNode; row?: AgentRow; host?: Host; onClose: () => void;
 }) {
-  const { client, inspect } = useWork();
+  const { client, inspect, desktop = true } = useWork();
   const discussion = useDiscussion(client, node.id, node.rev);
   const rail = useRef<HTMLElement>(null);
   const id = useId();
@@ -653,7 +653,7 @@ function AgentChat({ node, row, host, onClose }: {
 
   return (
     <aside ref={rail} id={id} className="agent-rail" data-side="right" aria-label={"Chat with " + name}
-      style={available >= 768 ? { width } : undefined}>
+      style={desktop && available ? { width } : undefined}>
       <div role="separator" tabIndex={0} aria-label="Resize agent chat" aria-controls={id}
         aria-orientation="vertical" aria-valuemin={min} aria-valuemax={max} aria-valuenow={width}
         aria-valuetext={width + " pixels"}
@@ -760,8 +760,8 @@ function AgentDirectory({ selectedId, onSelect }: {
   const fallbackNode = activeChatId ? graph.byId.get(activeChatId) : undefined;
   const chatNode = canDm ? (chatRow?.node ?? (fallbackNode?.node_type === "agent" ? fallbackNode : undefined)) : undefined;
 
-  return <div className="workspace-body h-full">
-    <section aria-label="Agents" className={`min-w-0 flex-1 h-full overflow-y-auto px-3 py-4 desk:px-5${chatNode ? " max-desk:hidden" : ""}`}>
+  return <div className="workspace-body h-full overflow-hidden">
+    <section aria-label="Agents" className={`@container min-w-0 flex-1 overflow-y-auto px-3 py-4 desk:px-5${chatNode ? " max-desk:hidden" : ""}`}>
     <div className="mx-auto grid max-w-6xl grid-cols-1 gap-4">
       <div className="flex flex-wrap items-center gap-2">
         <label className="relative mr-auto w-full max-w-sm">
@@ -790,7 +790,7 @@ function AgentDirectory({ selectedId, onSelect }: {
             const canStop = row.host_id ? host?.supports_stop : row.management?.stop;
             const canArchive = row.host_id ? host?.supports_archive : row.management?.archive;
             const chatting = !!node && chatNode?.id === node.id;
-            return <li key={routeKey(row)} className={`grid min-w-0 grid-cols-1 items-center gap-3 p-4 text-sm [overflow-wrap:anywhere] lg:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)_auto]${chatting ? " bg-muted/40" : ""}`}>
+            return <li key={routeKey(row)} className={`grid min-w-0 grid-cols-1 items-center gap-3 p-4 text-sm [overflow-wrap:anywhere] @3xl:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)_auto]${chatting ? " bg-muted/40" : ""}`}>
               <div className="flex min-w-0 items-start gap-3">
                 <Avatar node={node} fallback={name} agent size="md" />
                 <div className="grid min-w-0 gap-1">
@@ -812,7 +812,7 @@ function AgentDirectory({ selectedId, onSelect }: {
                 </p>
                 <p className="mt-1 font-mono text-xs text-muted-foreground">{row.runtime_agent_id || "Awaiting binding"}</p>
               </div>
-              <div className="flex flex-wrap items-center gap-2 lg:justify-end">
+              <div className="flex flex-wrap items-center gap-2 @3xl:justify-end">
                 {canDm && node && active && (
                   <Button
                     className="max-desk:min-h-11"
@@ -829,7 +829,7 @@ function AgentDirectory({ selectedId, onSelect }: {
                 {manage && canArchive && <ManageDialog kind="archive" row={row} name={name} disabled={pending} done={done} />}
                 {manage && !canStop && !canArchive && <span className="text-xs text-muted-foreground">Management unavailable</span>}
               </div>
-              {lifecycle && <div className="text-xs lg:col-span-3" role="status">
+              {lifecycle && <div className="text-xs @3xl:col-span-3" role="status">
                 <Badge tone={lifecycle.status === "failed" ? "danger" : pending ? "warning" : "neutral"}>
                   {humanize(lifecycle.kind)} {lifecycle.status === "claimed" ? "in progress" : lifecycle.status}
                 </Badge> {lifecycle.result?.error}

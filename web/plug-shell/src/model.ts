@@ -1,3 +1,4 @@
+import { agentBinding } from "./plugins/agentBinding";
 import type {
   ChangeSet,
   CommittedEntry,
@@ -141,11 +142,14 @@ export const touchedAt = (node: GraphNode | undefined) =>
 export function principalFor(graph: Graph, actorId: string | undefined) {
   if (!actorId) return undefined;
   const direct = graph.byId.get(actorId) ?? (actorId.startsWith("node:") ? graph.byId.get(actorId.slice(5)) : undefined);
-  if (direct?.node_type === "agent" || direct?.node_type === "human") return direct;
+  if (direct && (direct.node_type === "agent" || direct.node_type === "human" || agentBinding(graph.ontology, direct.node_type))) return direct;
   return graph.nodes.find(
-    (n) =>
-      (n.node_type === "human" || n.node_type === "agent") &&
-      [n.fields.handle, n.fields.actor_id, n.fields.principal_id, n.fields.paseo_agent_id].includes(actorId),
+    (n) => {
+      const binding = agentBinding(graph.ontology, n.node_type);
+      if (binding && n.fields[binding.id] === actorId) return true;
+      return (n.node_type === "human" || n.node_type === "agent" || !!binding) &&
+        [n.fields.handle, n.fields.actor_id, n.fields.principal_id].includes(actorId);
+    },
   );
 }
 export const authorName = (graph: Graph, actorId: string | undefined) => {

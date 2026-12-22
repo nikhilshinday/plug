@@ -26,6 +26,10 @@ export const settingsSchema = z.object({
   allowedProviders: z.array(providerId).default([]),
   allowedModels: z.array(modelId).default([]),
   allowedRoles: z.array(role).default([]),
+  conversationShares: z.array(z.strictObject({
+    server: serverUrl, space: spaceId, host: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/),
+    agent: nodeId, reader: nodeId, session: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/),
+  })).max(256).default([]),
   allowSpawn: z.boolean().default(false),
   allowStop: z.boolean().default(false),
   allowArchive: z.boolean().default(false),
@@ -36,9 +40,9 @@ export const settingsSchema = z.object({
 }).refine(values => !values.enabled ||
   (values.defaultHumanSponsorNodeId !== "" && values.provisionerTokenFile.trim() !== ""),
   "Set the sponsor node ID and provisioner token file before enabling the broker.")
-  .refine(v => !(v.allowSpawn || v.allowStop || v.allowArchive) ||
+  .refine(v => !(v.allowSpawn || v.allowStop || v.allowArchive || v.conversationShares.length) ||
     (v.hostTokenFile !== "" && v.hostTokenFile !== v.provisionerTokenFile),
-    "Use a separate host key file for lifecycle operations.");
+    "Use a separate host key file for management or conversation sharing.");
 export type Settings = z.infer<typeof settingsSchema>;
 export const brokerSettings = defineSettings({
   id: "broker", scope: "host", version: 1, schema: settingsSchema,

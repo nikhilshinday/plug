@@ -714,3 +714,125 @@ async fn buildbetter_manager_receives_ready_work_and_spawns_scoped_worker_alongs
     assert_eq!(sched_delivery["subscription_id"], "mgr-heartbeat");
     assert_eq!(sched_delivery["instruction"], "Run hourly review");
 }
+
+#[tokio::test]
+async fn conversation_requires_a_live_share_for_this_reader_host_binding_and_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut ontology = doc();
+    ontology.plugins.get_mut(&PLUGIN.into()).unwrap()["conversation_when"] =
+        json!("node_get(actor.claims.principal_node_id).type == 'human'");
+    fs::write(
+        tmp.path().join("ontology.json"),
+        serde_json::to_vec(&ontology).unwrap(),
+    )
+    .unwrap();
+    let (_daemon, base) = launch(
+        tmp.path(),
+        &[
+            "--no-skills",
+            "--no-editorial-guard",
+            "--no-paseo",
+            "--no-subscriptions",
+        ],
+    )
+    .await;
+    let admin = authenticated_client(&fs::read_to_string(tmp.path().join("admin.key")).unwrap());
+    let f = Fixture {
+        _daemon,
+        base,
+        client: admin,
+    };
+    let owner = key(&f, "north/bridge").await;
+    let other = key(&f, "south/bridge").await;
+    let agent = f
+        .create_node("agent", json!({"handle":"north/worker","active":false}))
+        .await;
+    let reader = f.create_node("human", json!({"active":true})).await;
+    let stranger = f.create_node("human", json!({"active":true})).await;
+    let reader_key = f
+        .rpc(
+            "auth.api_key.mint",
+            json!({"actor_id":"person:reader","principal_node_id":reader}),
+        )
+        .await;
+    let stranger_key = f
+        .rpc(
+            "auth.api_key.mint",
+            json!({"actor_id":"person:other","principal_node_id":stranger}),
+        )
+        .await;
+    let client = authenticated_client(reader_key["token"].as_str().unwrap());
+    let stranger = authenticated_client(stranger_key["token"].as_str().unwrap());
+    let read = |c: &reqwest::Client, address: &str| {
+        c.post(f.url("rpc")).header("Plug-RPC","1")
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"plugin.query","params":{
+            "plugin_id":PLUGIN,"name":"conversation","params":{"agent_node_id":agent,"expected_address":address}}}))
+    };
+    let mut ad = json!({"session":"first","capabilities":{"host_id":"north","provider":"demo","display_name":"North",
+        "workspaces":[],"allowed_roles":[],"providers":[],"supports_spawn":false,
+        "supports_stop":false,"supports_archive":false,"observed_at_ms":1}});
+    ok(post(&f, &owner, "capabilities", ad.clone())).await;
+    rejected(read(&client, "north/worker")).await;
+    let share = json!({"agent_node_id":agent,"reader_node_id":reader,"runtime_agent_id":"worker"});
+    ad["conversation_shares"] = json!([share]);
+    ok(post(&f, &owner, "capabilities", ad.clone())).await;
+    rejected(read(&stranger, "north/worker")).await;
+    rejected(read(&client, "south/worker")).await;
+    for moved in [false, true] {
+        let request = read(&client, "north/worker");
+        let result =
+            tokio::spawn(
+                async move { request.send().await.unwrap().json::<Value>().await.unwrap() },
+            );
+        let pending = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let ad = ok(post(&f, &owner, "capabilities", ad.clone())).await;
+                if !ad["conversation"].is_null() {
+                    break ad["conversation"].clone();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(pending["share"], share);
+        let page = json!({"messages":[{"role":"user","text":"hello"},{"role":"assistant","text":"world"}],"before":null});
+        let mut reply = json!({"host_id":"north","provider":"demo","session":"wrong","request_id":pending["request_id"],"page":page});
+        assert_eq!(
+            post(&f, &owner, "conversation", reply.clone())
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        reply["session"] = json!("first");
+        assert_eq!(
+            post(&f, &other, "conversation", reply.clone())
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        if moved {
+            f.rpc("tx.apply",json!({"changeset":{"ops":[{"op":"patch_node","target":agent,"fields":{"handle":"south/worker"}}]}})).await;
+        }
+        ok(post(&f, &owner, "conversation", reply.clone())).await;
+        assert_eq!(
+            post(&f, &owner, "conversation", reply)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        let result = result.await.unwrap();
+        if moved {
+            assert!(result.get("error").is_some());
+            assert!(result.get("result").is_none());
+        } else {
+            assert_eq!(result["result"], page);
+        }
+    }
+}

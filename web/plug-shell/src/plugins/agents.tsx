@@ -1,8 +1,9 @@
 import { Avatar } from "../components/Avatar";
-import { DiscussionTimeline } from "../components/Discussion";
+import { AgentConversations, RuntimeDetails, runtimeFields } from "./agentProfile";
+import { agentBinding } from "./agentBinding";
 import { PrincipalPicker } from "../components/PrincipalPicker";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import { ArrowLeft, ChevronLeft, ChevronRight, MessageSquare, Plus, RefreshCw, Search, X } from "lucide-react";
+import { ArrowLeft, ChevronDown, ChevronLeft, ChevronRight, MessageSquare, Plus, RefreshCw, Search, Server, X } from "lucide-react";
 import { PlugError, randomId, type PlugClient } from "../api/plugClient";
 import type { Fields, GraphNode } from "../api/types";
 import { Button } from "../components/ui/button";
@@ -126,7 +127,7 @@ export function useAgentProviders(enabled = true) {
 
 export function AgentPresenceDot({ presence }: { presence?: string }) {
   const color = presence === "idle" ? "bg-success" : presence === "working" ? "bg-info" : "bg-muted-foreground";
-  return <span aria-label={presenceLabel(presence)} className={"inline-block size-2 rounded-full " + color} />;
+  return <span aria-label={presenceLabel(presence)} className={"inline-block size-2 shrink-0 rounded-full " + color} />;
 }
 function presenceLabel(status?: string) {
   return status === "idle" ? "Ready" : status === "working" ? "Busy" : humanize(status || "unknown");
@@ -136,16 +137,19 @@ export function ChannelContractBar({
   agent,
   provider,
   presence,
+  direct,
 }: {
   agent?: string;
   provider?: string;
   presence?: string;
+  direct?: boolean;
 }) {
   return (
-    <div className="grid gap-1 break-words text-xs text-muted-foreground" role="status">
+    <div className="grid min-w-0 grid-cols-1 gap-1 text-xs text-subtle-foreground wrap-anywhere" role="status">
       <p>
         {agent && provider
-          ? `Replies appear here in Plug · Wakes ${agent} via ${provider}`
+          ? direct ? `Wakes this agent via ${provider}. Replies appear here.`
+            : `Replies appear here in Plug · Wakes ${agent} via ${provider}`
           : "Saved in Plug only · No agent will be woken"}
       </p>
       {agent && provider && presence === "working" && (
@@ -211,7 +215,8 @@ export function useDiscussionChannel(
     (!choice || (row.provider === choice.row.provider && row.host_id === choice.row.host_id))
   );
   const provider = providerFor(providers, presence);
-  const via = presence?.host_id && provider ? provider.display_name + " on " + presence.host_id : provider?.display_name;
+  const direct = chatMode === "direct_message" && !value && !mentions.length;
+  const via = provider && humanize(provider.display_name) + (!direct && presence?.host_id ? " on " + presence.host_id : "");
   const recipient = selected && provider ? nameOf(selected) : undefined;
   const blocked = explicit && (!choice || (!!lookup && !presence));
   const addressed = [...new Set([...(choice ? [choice.node.id] : []), ...mentions])];
@@ -257,10 +262,10 @@ export function useDiscussionChannel(
   const uncertain = discovery?.error || lookup?.error;
   const showPicker = enabled && providers.length > 0;
   const panel = (isChat || enabled || mentions.length > 0 || blocked) && (
-    <div className="grid min-w-0 grid-cols-1 gap-1.5">
+    <div className="grid min-w-0 grid-cols-1 gap-1.5 wrap-anywhere">
       {showPicker && (
         <div className="flex items-center gap-1.5">
-          <PrincipalPicker accessory={provider && selected ? <AgentPresenceDot presence={presence?.presence} /> : undefined} label="Message target" className="shrink text-xs" value={value}
+          <PrincipalPicker accessory={provider && selected ? <AgentPresenceDot presence={presence?.presence} /> : undefined} label="Message target" wrap className="shrink text-xs" value={value}
             onChange={choose} options={[
               { id: "", name: defaultRecipient ? nameOf(defaultRecipient) : "Default route", node: defaultRecipient, avatar: !!defaultRecipient,
                 label: "To: " + (defaultRecipient ? labelOf(defaultRecipient, presence?.host_id ?? hosts.get(defaultRecipient.id)) : "Default route") + (!value && presence ? " (" + presenceLabel(presence.presence) + ")" : "") },
@@ -280,7 +285,9 @@ export function useDiscussionChannel(
         </div>
       ) : presence?.host_id && presence.presence === "offline" && recipient && (!to || to.length === 1) ? (
         <p role="status" className="break-words text-xs text-muted-foreground">
-          {recipient} is offline on {presence.host_id}. Plug will keep your message here.
+          {direct
+            ? "Agent offline. Messages stay in Plug."
+            : <>{recipient} is offline on {presence.host_id}. Plug will keep your message here.</>}
         </p>
       ) : mentions.length > 0 && to?.length ? (
         <p role="status" className="text-xs text-muted-foreground">
@@ -295,7 +302,7 @@ export function useDiscussionChannel(
       ) : !isChat && enabled && providers.length > 0 && value !== "plug-only" ? (
         <p className="text-xs text-muted-foreground">Replies appear here in Plug · Space rules determine delivery</p>
       ) : (
-        <ChannelContractBar agent={recipient} provider={via} presence={presence?.presence} />
+        <ChannelContractBar agent={recipient} provider={via} presence={presence?.presence} direct={direct} />
       )}
     </div>
   );
@@ -480,7 +487,7 @@ function SpawnDialog({ hosts, reason, projectEdge, done }: {
   }
   return <Dialog open={action.open} onOpenChange={open}>
     <DialogTrigger asChild>
-      <Button disabled={!!reason} size="touch"><Plus />Spawn Agent</Button>
+      <Button disabled={!!reason} title={reason} variant={reason ? "outline" : "default"} size="touch" className="desk:min-h-9 @max-md:size-11 @max-md:px-0 desk:@max-md:size-9" aria-label="Spawn Agent"><Plus /><span className="@max-md:sr-only">Spawn Agent</span></Button>
     </DialogTrigger>
     <DialogContent className="max-w-xl" hideClose={action.busy}>
       <DialogHeader>
@@ -582,7 +589,7 @@ function ManageDialog({ kind, row, name, disabled, done }: {
         <DialogDescription className="[overflow-wrap:anywhere]">
           {kind === "stop" ? "Interrupt the current turn. The agent will remain available." :
             "Archive this runtime and mark the agent inactive. Its graph history will remain."}
-          <br />{row.host_id || "Local host"} · {row.runtime_agent_id}
+          <br />{row.host_id || "Plug server"} · {row.runtime_agent_id}
         </DialogDescription>
       </DialogHeader>
       {action.error && <p role="alert" className="px-5 pb-3 text-sm text-destructive">{action.error}</p>}
@@ -603,8 +610,8 @@ function hostLabel(h: Host) {
     h.display_name + " · " + h.host_id : h.host_id;
 }
 
-function AgentChat({ node, row, host, onClose }: {
-  node: GraphNode; row?: AgentRow; host?: Host; onClose: () => void;
+function AgentChat({ node, row, onClose }: {
+  node: GraphNode; row?: AgentRow; onClose: () => void;
 }) {
   const { client, inspect, desktop = true } = useWork();
   const discussion = useDiscussion(client, node.id, node.rev);
@@ -625,7 +632,8 @@ function AgentChat({ node, row, host, onClose }: {
   }, []);
 
   const min = Math.min(320, Math.floor(available * 0.54));
-  const max = Math.min(640, Math.floor(available * 0.68));
+  // Leave room for the directory's search, refresh and spawn controls.
+  const max = Math.max(min, Math.min(640, Math.floor(available * 0.68), available - 260));
   const compact = Math.min(420, Math.floor(available * 0.5));
   const clamp = (value: number) => Math.min(max, Math.max(min, Math.round(value)));
   const regular = clamp(preferred > max ? compact : preferred || compact);
@@ -645,14 +653,12 @@ function AgentChat({ node, row, host, onClose }: {
   };
   const name = row?.name || nameOf(node);
   const role = row?.role || field(node, "role");
-  const runtime = [row?.runtime_provider || field(node, "provider") || row?.provider, row?.model || field(node, "model")]
-    .filter(Boolean).join(" / ");
   const active = row?.active !== false && node.fields.active !== false;
   const presence = active ? row?.presence : "inactive";
-  const subtitle = [role && humanize(role), runtime, host ? hostLabel(host) : row?.host_id].filter(Boolean).join(" · ");
+  const subtitle = [role && humanize(role), presenceLabel(presence)].filter(Boolean).join(" · ");
 
   return (
-    <aside ref={rail} id={id} className="agent-rail" data-side="right" aria-label={"Chat with " + name}
+    <aside ref={rail} id={id} className="agent-rail @container" data-side="right" aria-label={"Chat with " + name}
       style={desktop && available ? { width } : undefined}>
       <div role="separator" tabIndex={0} aria-label="Resize agent chat" aria-controls={id}
         aria-orientation="vertical" aria-valuemin={min} aria-valuemax={max} aria-valuenow={width}
@@ -680,32 +686,34 @@ function AgentChat({ node, row, host, onClose }: {
       />
       <header className="rail-header">
         <div className="flex min-w-0 items-center gap-2">
-          <Button variant="ghost" size="icon-sm" className="desk:hidden shrink-0" aria-label="Back to agents" onClick={onClose}>
-            <ArrowLeft className="size-4" />
+          <Button variant="ghost" size="icon-touch" className="-ml-2 desk:hidden" aria-label="Back to agents" onClick={onClose}>
+            <ArrowLeft className="size-5" />
           </Button>
-          <div className="min-w-0">
-            <h2 className="agent-name flex items-center gap-2">
-              <button type="button" className="min-w-0 text-left hover:underline" onClick={() => inspect(node)}>
-                <Avatar node={node} full />
-              </button>
-              {presence && <AgentPresenceDot presence={presence} />}
-            </h2>
-            <p className="agent-role truncate">{subtitle || "Direct message"}</p>
+          <div className="flex min-w-0 items-center gap-2.5">
+            <Avatar node={node} size="md" agent decorative />
+            <div className="min-w-0">
+              <h2 className="text-[15px] leading-5 font-semibold wrap-anywhere">
+                <button type="button" title={name} className="line-clamp-2 text-left hover:underline" onClick={() => inspect(node)}>{name}</button>
+              </h2>
+              <p className="mt-1 flex items-center gap-1.5 text-xs text-subtle-foreground wrap-anywhere">
+                {presence && <AgentPresenceDot presence={presence} />}{subtitle || "Direct message"}
+              </p>
+            </div>
           </div>
         </div>
-        <div className="flex shrink-0 items-center gap-1">
+        <div className="hidden shrink-0 items-center gap-1 desk:flex">
           <Button variant="outline" size="xs" onClick={toggle}
-            className="max-desk:hidden h-[26px] gap-1 px-[7px] text-[11.5px]"
+            className="h-8 gap-1 px-2 text-xs"
             aria-label={atMax ? "Restore agent chat width" : "Expand agent chat"} aria-controls={id}>
             {atMax ? <ChevronRight className="size-3.5" /> : <ChevronLeft className="size-3.5" />}
-            {atMax ? "Restore" : "Expand"}
+            <span className="hidden @sm:inline">{atMax ? "Restore" : "Expand"}</span>
           </Button>
-          <Button variant="ghost" size="icon-sm" aria-label="Close chat" onClick={onClose}>
+          <Button variant="ghost" size="icon-sm" className="max-desk:hidden" aria-label="Close chat" onClick={onClose}>
             <X className="size-4" />
           </Button>
         </div>
       </header>
-      <DiscussionTimeline node={node} chatRole="direct_message" discussion={discussion} canAttach={false} />
+      <AgentConversations node={node} discussion={discussion} active={active} canAttach={false} />
     </aside>
   );
 }
@@ -715,13 +723,33 @@ function AgentDirectory({ selectedId, onSelect }: {
   onSelect?: (id?: string, opts?: { replace?: boolean }) => void;
 }) {
   const { graph, inspect } = useWork();
+  const [expanded, setExpanded] = useState<string>();
+  // The chat rail can leave a phone-sized directory even on a desktop.
+  // Match the actual cell count, including the expanded row's colSpan.
+  const content = useRef<HTMLDivElement>(null);
+  const [layout, setLayout] = useState<"full" | "compact" | "stacked">("full");
+  const compact = layout !== "full";
+  const stacked = layout === "stacked";
+  useLayoutEffect(() => {
+    const el = content.current;
+    if (!el) return;
+    const measure = () => {
+      const width = el.clientWidth;
+      setLayout(!width || width >= 560 ? "full" : width >= 280 ? "compact" : "stacked");
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
   const [tick, setTick] = useState(0);
   const [feedback, setFeedback] = useState("");
   const [search, setSearch] = useState("");
   const [localSelected, setLocalSelected] = useState<string>();
   const activeChatId = onSelect ? selectedId : localSelected;
   const selectChat = (id?: string) => (onSelect ? onSelect(id) : setLocalSelected(id));
-  const canDm = !!graph.ontology.node_types.agent?.compose?.some(c => c.trait === "std.commentable");
+  const canDm = (node?: GraphNode) => !!node && graph.ontology.node_types[node.node_type]?.compose?.some(c => c.trait === "std.commentable");
+  const providers = useAgentProviders();
   const directory = usePluginQuery<{ agents: AgentRow[] }>("plug.agents", "directory", {}, true, tick, 10000);
   const discovery = usePluginQuery<HostList>("plug.agents", "hosts", {}, true, tick, 10000);
   // Expire a lease even if the next refresh hangs. Anchor server timestamps
@@ -740,39 +768,46 @@ function AgentDirectory({ selectedId, onSelect }: {
     h.providers.some(p => p.models.length));
   const reason = !discovery ? "Checking available hosts…" : discovery.error ? "Unable to load host capabilities." :
     !discovery.data?.can_spawn ? "You don’t have permission to spawn agents." :
-      !eligible.length ? "No spawn-capable host is online." : undefined;
+      !eligible.length ? "No connected host can start an agent." : undefined;
   const done = (message: string) => {
     setFeedback(message);
     setTick(n => n + 1);
   };
   const allRows = (directory?.data?.agents ?? []).map(row => {
     const node = row.principal_id ? graph.byId.get(row.principal_id) : undefined;
-    const name = row.name || (node ? nameOf(node) : row.runtime_agent_id || "Unnamed agent");
+    const name = node ? nameOf(node) : row.name || "Unnamed agent";
     const host = hosts.find(h => h.host_id === row.host_id && (!row.provider || row.provider === h.provider));
     const role = row.role || field(node, "role");
-    const runtime = [row.runtime_provider || field(node, "provider") || row.provider, row.model || field(node, "model")].filter(Boolean).join(" / ");
-    return { row, node, name, host, role, runtime };
-  }).sort((a, b) => a.name.localeCompare(b.name));
-  const rows = allRows.filter(({ row, name, role, runtime, host }) =>
-    [name, role, runtime, host?.display_name, row.host_id, row.runtime_agent_id].join(" ").toLowerCase().includes(search.trim().toLowerCase())
+    const binding = node && agentBinding(graph.ontology, node.node_type);
+    const provider = providers.find(p => p.id === row.provider)?.display_name || row.provider || binding?.provider;
+    const connection = provider ? humanize(provider) : "Runtime";
+    const hostName = host ? hostLabel(host) : row.host_id || (row.runtime_agent_id ? "Plug server" : "Awaiting binding");
+    const fields = runtimeFields(graph.ontology, node, row);
+    const active = row.active !== false && node?.fields.active !== false;
+    return { row, node, name, host, role, active, hostName, connection, fields };
+  }).sort((a, b) => Number(b.active) - Number(a.active) || a.name.localeCompare(b.name));
+  const rows = allRows.filter(({ row, name, role, fields, hostName, connection }) =>
+    [name, role, ...fields.map(([, value]) => value), hostName, connection, row.runtime_agent_id].join(" ").toLowerCase().includes(search.trim().toLowerCase())
   );
   const chatRow = activeChatId ? allRows.find(item => item.node?.id === activeChatId) : undefined;
-  const fallbackNode = activeChatId ? graph.byId.get(activeChatId) : undefined;
-  const chatNode = canDm ? (chatRow?.node ?? (fallbackNode?.node_type === "agent" ? fallbackNode : undefined)) : undefined;
+  const fallback = activeChatId ? graph.byId.get(activeChatId) : undefined;
+  const selected = chatRow?.node ?? (fallback && (fallback.node_type === "agent" || agentBinding(graph.ontology, fallback.node_type)) ? fallback : undefined);
+  const chatNode = canDm(selected) ? selected : undefined;
+  const hasChat = allRows.some(({ node }) => canDm(node));
 
   return <div className="workspace-body h-full overflow-hidden">
     <section aria-label="Agents" className={`@container min-w-0 flex-1 overflow-y-auto px-3 py-4 desk:px-5${chatNode ? " max-desk:hidden" : ""}`}>
-    <div className="mx-auto grid max-w-6xl grid-cols-1 gap-4">
+    <div ref={content} className="mx-auto grid max-w-6xl grid-cols-1 gap-3">
       <div className="flex flex-wrap items-center gap-2">
-        <label className="relative mr-auto w-full max-w-sm">
+        <label className="relative mr-auto min-w-0 flex-1 @md:max-w-sm">
           <Search className="absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
-          <Input className="pl-9" aria-label="Search agents" placeholder="Search agents, roles, hosts or models" type="search"
+          <Input className="h-11 pl-9 desk:h-9" aria-label="Search agents" placeholder={stacked ? "Search" : "Search agents"} type="search"
             value={search} onChange={event => setSearch(event.target.value)} />
         </label>
-        <Button variant="outline" size="icon-touch" aria-label="Refresh agents" onClick={() => setTick(n => n + 1)}><RefreshCw /></Button>
+        <Button variant="outline" size="icon-touch" className="desk:size-9" aria-label="Refresh agents" onClick={() => setTick(n => n + 1)}><RefreshCw /></Button>
         <SpawnDialog hosts={eligible} projectEdge={discovery?.data?.project_edge} reason={reason} done={done} />
       </div>
-      {reason && <p className="text-sm text-muted-foreground" role="status">{reason}</p>}
+      {reason && <p className="text-xs text-muted-foreground @2xl:text-right" role="status">{reason}</p>}
       {feedback && <div role="status" className="flex items-center justify-between gap-2 text-sm [overflow-wrap:anywhere]">
         {feedback}<Button variant="ghost" size="sm" onClick={() => setFeedback("")}>Dismiss</Button>
       </div>}
@@ -780,63 +815,99 @@ function AgentDirectory({ selectedId, onSelect }: {
         <p role="alert">Unable to load the directory. {directory.error}</p> :
         !rows.length ? <p>{search ? "No matching agents." : "No agents in this directory yet."}
           {search && <Button variant="link" onClick={() => setSearch("")}>Clear search</Button>}</p> :
-        <ul className="divide-y divide-border rounded-lg border border-border bg-card">
-          {rows.map(({ row, node, name, host, role, runtime }) => {
-            const lifecycle = row.lifecycle;
-            const pending = lifecycle?.status === "pending" || lifecycle?.status === "claimed";
-            const active = row.active !== false && node?.fields.active !== false;
-            const presence = active ? row.presence : "inactive";
-            const manage = discovery?.data?.can_manage && row.principal_id && row.runtime_agent_id && active;
-            const canStop = row.host_id ? host?.supports_stop : row.management?.stop;
-            const canArchive = row.host_id ? host?.supports_archive : row.management?.archive;
-            const chatting = !!node && chatNode?.id === node.id;
-            return <li key={routeKey(row)} className={`grid min-w-0 grid-cols-1 items-center gap-3 p-4 text-sm [overflow-wrap:anywhere] @3xl:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)_auto]${chatting ? " bg-muted/40" : ""}`}>
-              <div className="flex min-w-0 items-start gap-3">
-                <Avatar node={node} fallback={name} agent size="md" />
-                <div className="grid min-w-0 gap-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    {node ? <button className="min-w-0 text-left font-semibold hover:underline" onClick={() => inspect(node)}>{name}</button> :
-                      <strong>{name}</strong>}
-                    <Badge tone={presence === "working" ? "info" : presence === "idle" ? "success" : "neutral"}>
-                      {presenceLabel(presence)}
-                    </Badge>
+        <div className="min-w-0 overflow-hidden rounded-lg border border-border bg-card">
+          <table aria-label="Agent directory" className="w-full table-fixed text-left text-sm wrap-anywhere">
+            <thead className="bg-muted/40 text-xs text-muted-foreground">
+              <tr className="[&>th]:py-2.5 [&>th]:font-medium">
+                <th scope="col" className="px-2 @xs:px-3">Agent</th>
+                {!compact && <th scope="col" className="w-24 px-3">Status</th>}
+                {!stacked && <th scope="col" className={compact ? "w-20 px-1 text-center @sm:w-24 @md:w-32 @md:text-left" : "w-[30%] px-3"}>Connection</th>}
+                {hasChat && <th scope="col" className="w-12 px-1 text-center @sm:w-14 @2xl:w-20">Chat</th>}
+              </tr>
+            </thead>
+            {rows.map(({ row, node, name, host, role, fields, active, connection, hostName }) => {
+              const key = routeKey(row);
+              const open = expanded === key;
+              const lifecycle = row.lifecycle;
+              const pending = lifecycle?.status === "pending" || lifecycle?.status === "claimed";
+              const presence = active ? row.presence : "inactive";
+              const manage = discovery?.data?.can_manage && row.principal_id && row.runtime_agent_id && active;
+              const canStop = row.host_id ? host?.supports_stop : row.management?.stop;
+              const canArchive = row.host_id ? host?.supports_archive : row.management?.archive;
+              const chatting = !!node && chatNode?.id === node.id;
+              const status = <span className="inline-flex min-w-0 items-center gap-1 text-xs text-subtle-foreground @xs:gap-1.5">
+                <AgentPresenceDot presence={presence} />{presenceLabel(presence)}
+              </span>;
+              const toggle = <button type="button"
+                className="group inline-flex min-h-11 max-w-full items-center gap-1.5 text-left text-xs font-medium text-subtle-foreground hover:text-foreground aria-expanded:text-state-review"
+                aria-expanded={open} aria-label={connection + " connection for " + name} aria-description={hostName}
+                onClick={() => setExpanded(open ? undefined : key)}>
+                <span className="grid min-w-0 grid-cols-1 gap-0.5">
+                  <span className="inline-flex min-w-0 items-center gap-1.5">
+                    <Server className="hidden size-3.5 shrink-0 @sm:block" />
+                    <span className="min-w-0 group-hover:underline">{connection}</span>
+                    <ChevronDown className={open ? "size-3.5 shrink-0 rotate-180" : "size-3.5 shrink-0"} />
+                  </span>
+                  <span className={"truncate font-normal text-muted-foreground" + (compact ? " hidden @md:block" : "")} title={hostName}>
+                    {host?.display_name || hostName}
+                  </span>
+                </span>
+              </button>;
+              const identity = <>
+                <Avatar node={node} fallback={name} agent size={stacked ? "sm" : "md"} decorative />
+                <span className="grid min-w-0 flex-1 grid-cols-1 gap-0.5">
+                  <span className="line-clamp-2 font-semibold">{name}</span>
+                  <span className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-xs text-muted-foreground @xs:gap-x-2">
+                    {role && <span>{humanize(role)}</span>}
+                    {compact && status}
+                  </span>
+                </span>
+              </>;
+              const identityClass = "flex min-h-11 w-full min-w-0 items-center gap-2 text-left @xs:gap-2.5";
+              return <tbody key={key} className={"border-t border-border" + (chatting ? " bg-primary/8" : open ? " bg-muted/50" : "")}>
+                <tr className="[&>td]:py-2.5">
+                  <td className="pr-1 pl-2 @xs:pl-3">
+                    {node ? <button type="button" aria-label={name} title={name}
+                      aria-description={[role && humanize(role), compact && presenceLabel(presence)].filter(Boolean).join(" · ") || undefined}
+                      className={identityClass + " hover:text-state-review"} onClick={() => inspect(node)}>
+                      {identity}
+                    </button> : <div className={identityClass}>{identity}</div>}
+                    {stacked && <div className="ml-7">{toggle}</div>}
+                    {lifecycle && <div className="mt-1 ml-9 text-xs" role="status">
+                      <Badge tone={lifecycle.status === "failed" ? "danger" : pending ? "warning" : "neutral"}>
+                        {humanize(lifecycle.kind)} {lifecycle.status === "claimed" ? "in progress" : lifecycle.status}
+                      </Badge> {lifecycle.result?.error}
+                    </div>}
+                  </td>
+                  {!compact && <td className="px-3">{status}</td>}
+                  {!stacked && <td className={compact ? "px-1 text-center @md:text-left" : "px-3"}>{toggle}</td>}
+                  {hasChat && <td className="text-center">{node && canDm(node) &&
+                    <Button variant={chatting ? "secondary" : "ghost"} size="icon-touch" className="aria-pressed:bg-primary/10 aria-pressed:text-state-review" aria-pressed={chatting}
+                      aria-label={(active ? "Chat with " : "Read messages with ") + name}
+                      onClick={() => selectChat(chatting ? undefined : node.id)}>
+                      <MessageSquare className="size-[18px]" />
+                    </Button>}
+                  </td>}
+                </tr>
+                {open && <tr><td colSpan={1 + Number(!compact) + Number(!stacked) + Number(hasChat)} className="px-3 pb-3">
+                  <div className="grid min-w-0 grid-cols-1 gap-3 rounded-lg border border-border bg-input p-3 @2xl:grid-cols-[minmax(0,1fr)_minmax(0,2fr)] @2xl:p-4">
+                    <strong className="flex items-start gap-2 text-[13px] font-semibold">
+                      <Server className="mt-0.5 size-4 shrink-0 text-muted-foreground" />{connection} connection
+                    </strong>
+                    <RuntimeDetails provider={connection} host={row.host_id ? hostName : undefined} id={row.runtime_agent_id}
+                      fields={[...fields, ["Bridge", host ? "Connected" : ""]]}>
+                      {manage && <div className="flex flex-wrap gap-2">
+                        {canStop && <ManageDialog kind="stop" row={row} name={name} disabled={pending} done={done} />}
+                        {canArchive && <ManageDialog kind="archive" row={row} name={name} disabled={pending} done={done} />}
+                        {!canStop && !canArchive && <span className="text-xs text-muted-foreground">Management unavailable</span>}
+                      </div>}
+                    </RuntimeDetails>
                   </div>
-                  <span className="text-xs text-muted-foreground">{[role && humanize(role), runtime].filter(Boolean).join(" · ") || "Runtime unknown"}</span>
-                </div>
-              </div>
-              <div className="min-w-0">
-                <p className="flex flex-wrap items-center gap-1.5">
-                  {host && <span className="size-2 shrink-0 rounded-full bg-success" role="img" aria-label="Host connected"
-                    title={"Host last seen " + new Date(host.received_at_ms).toLocaleTimeString()} />}
-                  <span className="min-w-0">{host ? hostLabel(host) : row.host_id || "Local host"}</span>
-                </p>
-                <p className="mt-1 font-mono text-xs text-muted-foreground">{row.runtime_agent_id || "Awaiting binding"}</p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2 @3xl:justify-end">
-                {canDm && node && active && (
-                  <Button
-                    className="max-desk:min-h-11"
-                    variant={chatting ? "secondary" : "outline"}
-                    size="sm"
-                    aria-pressed={chatting}
-                    aria-label={"Chat with " + name}
-                    onClick={() => selectChat(chatting ? undefined : node.id)}
-                  >
-                    <MessageSquare className="size-3.5" />Chat
-                  </Button>
-                )}
-                {manage && canStop && <ManageDialog kind="stop" row={row} name={name} disabled={pending} done={done} />}
-                {manage && canArchive && <ManageDialog kind="archive" row={row} name={name} disabled={pending} done={done} />}
-                {manage && !canStop && !canArchive && <span className="text-xs text-muted-foreground">Management unavailable</span>}
-              </div>
-              {lifecycle && <div className="text-xs @3xl:col-span-3" role="status">
-                <Badge tone={lifecycle.status === "failed" ? "danger" : pending ? "warning" : "neutral"}>
-                  {humanize(lifecycle.kind)} {lifecycle.status === "claimed" ? "in progress" : lifecycle.status}
-                </Badge> {lifecycle.result?.error}
-              </div>}
-            </li>;
-          })}
-        </ul>}
+                </td></tr>}
+              </tbody>;
+            })}
+          </table>
+        </div>}
     </div>
     </section>
     {chatNode && (
@@ -844,7 +915,6 @@ function AgentDirectory({ selectedId, onSelect }: {
         key={chatNode.id}
         node={chatNode}
         row={chatRow?.row}
-        host={chatRow?.host}
         onClose={() => selectChat(undefined)}
       />
     )}

@@ -39,6 +39,8 @@ pub(crate) async fn verify_owner(
 struct Advertisement {
     session: BridgeSessionId,
     capabilities: HostCapabilities,
+    #[serde(default)]
+    conversation_shares: Vec<conversation::Share>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -95,17 +97,51 @@ impl AgentsPlugin {
             let Advertisement {
                 session,
                 capabilities: caps,
+                conversation_shares,
             } = serde_json::from_slice(&c.body)
                 .map_err(|_| invalid("invalid host advertisement"))?;
             verify_owner(&view, &cfg, owner.principal, &caps.host_id, &caps.provider).await?;
             let instant = Instant::now();
-            self.bridges.advertise(
-                c.space_id,
-                meta.incarnation,
-                HostLease::new(caps, owner, session, instant),
-                instant,
-            )?;
-            return Ok(json!({"registered":true,"received_at_ms":now}));
+            let mut lease = HostLease::new(caps, owner, session, instant);
+            lease.shares = conversation_shares;
+            self.bridges
+                .advertise(c.space_id, meta.incarnation, lease.clone(), instant)?;
+            let mut result = json!({"registered":true,"received_at_ms":now});
+            if !lease.shares.is_empty() {
+                result["conversation"] =
+                    self.conversations
+                        .poll(c.space_id, meta.incarnation, &lease)?;
+            }
+            return Ok(result);
+        }
+        if name == "bridge/conversation" {
+            if c.body.len() > 524288 {
+                return Err(invalid("conversation page too large"));
+            }
+            let reply: conversation::Reply = serde_json::from_slice(&c.body)
+                .map_err(|_| invalid("invalid conversation page"))?;
+            verify_owner(
+                &view,
+                &cfg,
+                owner.principal,
+                &reply.host_id,
+                &reply.provider,
+            )
+            .await?;
+            let lease = self
+                .bridges
+                .live(c.space_id, meta.incarnation, Instant::now())?
+                .into_iter()
+                .find(|l| {
+                    l.owner == owner
+                        && l.session == reply.session
+                        && l.caps.host_id == reply.host_id
+                        && l.caps.provider == reply.provider
+                })
+                .ok_or_else(denied)?;
+            self.conversations
+                .complete(c.space_id, meta.incarnation, &lease, reply)?;
+            return Ok(json!({"received":true}));
         }
         if name == "bridge/commands/poll" {
             let poll: Poll =

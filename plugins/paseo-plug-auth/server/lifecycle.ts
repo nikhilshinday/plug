@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { modelId, nodeId, providerId, role, workspaceId, type Settings } from "../shared/settings";
+import { serveConversation, sharesFor } from "./conversation";
 import { runtimeId } from "./address";
 import type { LocalPaseo } from "./localPaseo";
 import type { PlugBroker } from "./plugBroker";
@@ -38,7 +39,7 @@ const receipt = z.strictObject({
 type Receipt = z.infer<typeof receipt>;
 
 export function managementEnabled(config: Settings) {
-  return config.enabled && !!config.hostTokenFile && (config.allowSpawn || config.allowStop || config.allowArchive);
+  return config.enabled && !!config.hostTokenFile && (config.allowSpawn || config.allowStop || config.allowArchive || config.conversationShares.length > 0);
 }
 
 function allowed(config: Settings, catalog: Catalog, workspace: string, provider: string, model: string) {
@@ -102,9 +103,12 @@ export class LifecycleBridge {
     const previous = await this.broker.store.lifecycleReceipt(route);
     if (previous) return confirm(receipt.parse(previous));
 
+    const shares = sharesFor(config, host);
+    const manage = config.allowSpawn || config.allowStop || config.allowArchive;
+    if (!manage && !shares.length) return;
     const key = host + digest;
     if (this.catalog?.key !== key || Date.now() - this.catalog.at >= 60_000) {
-      const data = await this.runtime.discover(config);
+      const data = manage ? await this.runtime.discover(config) : { workspaces: [], providers: [] };
       if (!await current()) return;
       this.catalog = { key, at: Date.now(), data };
     }
@@ -113,7 +117,12 @@ export class LifecycleBridge {
     const caps = { ...data, host_id: host, provider: "paseo", display_name: host,
       allowed_roles: config.allowedRoles, supports_spawn: ready && config.allowSpawn,
       supports_stop: ready && config.allowStop, supports_archive: ready && config.allowArchive, observed_at_ms: at };
-    z.object({ registered: z.literal(true) }).parse(await post("capabilities", { session, capabilities: caps }));
+    const ad = await post("capabilities", { session, capabilities: caps,
+      ...(shares.length ? { conversation_shares: shares } : {}) });
+    const { conversation } = z.object({ registered: z.literal(true), conversation: z.unknown().optional() }).parse(ad);
+    if (conversation && shares.length) {
+      await serveConversation(conversation, config, host, session, this.runtime, current, post);
+    }
     if (!ready) return;
     const poll = await post("commands/poll", { host_id: host, provider: "paseo", session });
     const [raw] = z.strictObject({ commands: z.array(z.unknown()).max(1) }).parse(poll).commands;

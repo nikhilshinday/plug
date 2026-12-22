@@ -1,7 +1,15 @@
 import { useEffect, useLayoutEffect, useState, type ReactNode } from "react";
-import { Cable, Fingerprint, KeyRound, ShieldAlert } from "lucide-react";
-import { PlugClient, PlugError, base64url, decode64 } from "../api/plugClient";
-import type { Assertion, PresenceTarget, Session } from "../api/types";
+import { Cable, Fingerprint, KeyRound, Layers, ShieldAlert } from "lucide-react";
+import {
+  PlugClient,
+  PlugError,
+  base64url,
+  decode64,
+  hostLogout,
+  hostMe,
+  startHostOidc,
+} from "../api/plugClient";
+import type { Assertion, HostSession, PresenceTarget, Session } from "../api/types";
 import { cn } from "../lib/utils";
 import { Button } from "./ui/button";
 import { Callout } from "./ui/callout";
@@ -18,6 +26,69 @@ import { Input, Label, NativeSelect } from "./ui/input";
 import { Segmented } from "./ui/tabs";
 
 const LOOPBACK = ["localhost", "127.0.0.1", "[::1]"];
+const SSO_SIGNED_OUT_KEY = "plug.oidc.signed_out";
+const SSO_SILENT_PREFIX = "plug.oidc.silent:";
+
+function readStorage(key: string): string | null {
+  try {
+    return window.sessionStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeStorage(key: string, value: string | null) {
+  try {
+    if (value === null) window.sessionStorage.removeItem(key);
+    else window.sessionStorage.setItem(key, value);
+  } catch {
+    /* Storage may be unavailable in restricted contexts. */
+  }
+}
+
+export function clearSsoState(scopeKey?: string) {
+  writeStorage(SSO_SIGNED_OUT_KEY, null);
+  if (scopeKey) writeStorage(SSO_SILENT_PREFIX + scopeKey, null);
+}
+
+export function markSsoSignedOut() {
+  writeStorage(SSO_SIGNED_OUT_KEY, "1");
+}
+
+function consumeSsoQueryParams(): { authError: string | null; ssoChecked: boolean } {
+  const url = new URL(window.location.href);
+  const authError = url.searchParams.get("auth_error");
+  const ssoChecked = url.searchParams.get("sso_checked") === "1";
+  let mutated = false;
+  if (authError !== null) {
+    url.searchParams.delete("auth_error");
+    mutated = true;
+  }
+  if (ssoChecked) {
+    url.searchParams.delete("sso_checked");
+    mutated = true;
+  }
+  if (mutated) history.replaceState(history.state, "", url);
+  return { authError, ssoChecked };
+}
+
+function shouldAttemptSilentSso(scopeKey: string, authError: string | null, ssoChecked: boolean): boolean {
+  if (authError !== null || ssoChecked) return false;
+  if (readStorage(SSO_SIGNED_OUT_KEY) === "1") return false;
+  if (readStorage(SSO_SILENT_PREFIX + scopeKey) === "1") return false;
+  return true;
+}
+
+function isLoopbackOfflineError(err: unknown): boolean {
+  return (
+    LOOPBACK.includes(location.hostname) &&
+    (err instanceof TypeError ||
+      (err instanceof Error && err.name === "TimeoutError") ||
+      (err instanceof PlugError &&
+        err.code === "invalid_response" &&
+        [200, 404].includes(err.status ?? 0)))
+  );
+}
 /**
  * Why passkeys cannot work on this page, if they can't. WebAuthn requires a
  * secure context; plain http:// is only allowed for localhost.
@@ -249,6 +320,7 @@ type Props = {
   client: PlugClient;
   spaces?: string[];
   switchSpace?: (id: string) => void;
+  openSpaces?: () => void;
   offline: () => void;
   children: (session: Session, logout: () => Promise<void>) => ReactNode;
 };
@@ -258,14 +330,19 @@ export function AuthGate({
   children,
   spaces,
   switchSpace,
+  openSpaces,
 }: Props) {
   const [session, setSession] = useState<Session | null>(null),
     [expired, setExpired] = useState(false),
     [error, setError] = useState(""),
     [busy, setBusy] = useState(false),
+    [autoChecking, setAutoChecking] = useState(false),
     [tab, setTab] = useState<"passkey" | "token">("passkey"),
     [value, setValue] = useState("");
+  const [oidc, setOidc] = useState<Session["oidc"]>();
+  const [ssoError, setSsoError] = useState("");
   const blocked = client.demo ? null : passkeyBlockedReason();
+  const scopeKey = "space:" + client.space;
   useLayoutEffect(() => {
     if (!session?.actor || session.authenticated === false) return;
     client.setUnauthorizedHandler(() => {
@@ -281,19 +358,37 @@ export function AuthGate({
     client
       .me()
       .then((s) => {
-        if (active) setSession(s);
+        if (!active) return;
+        setSession(s);
+        setOidc(s.oidc);
+        if (s.authenticated !== false && s.actor) {
+          clearSsoState(scopeKey);
+          return;
+        }
+        if (s.oidc?.enabled) {
+          const { authError, ssoChecked } = consumeSsoQueryParams();
+          if (authError !== null) {
+            setSsoError(
+              authError === "not_authorized"
+                ? "Your account is not bound to a principal in this space. Ask a space admin to grant access."
+                : "SSO sign-in failed. Please try again.",
+            );
+            return;
+          }
+          if (ssoChecked) {
+            writeStorage(SSO_SILENT_PREFIX + scopeKey, "1");
+            return;
+          }
+          if (shouldAttemptSilentSso(scopeKey, authError, ssoChecked)) {
+            writeStorage(SSO_SILENT_PREFIX + scopeKey, "1");
+            setAutoChecking(true);
+            client.startOidc(s.oidc.login_url, { silent: true });
+          }
+        }
       })
       .catch((err) => {
         if (!active) return;
-        if (
-          !client.demo &&
-          LOOPBACK.includes(location.hostname) &&
-          (err instanceof TypeError ||
-            err?.name === "TimeoutError" ||
-            (err instanceof PlugError &&
-              err.code === "invalid_response" &&
-              [200, 404].includes(err.status ?? 0)))
-        ) {
+        if (!client.demo && isLoopbackOfflineError(err)) {
           offline();
           return;
         }
@@ -304,8 +399,9 @@ export function AuthGate({
     return () => {
       active = false;
     };
-  }, [client, offline]);
+  }, [client, offline, scopeKey]);
   const signout = async () => {
+    markSsoSignedOut();
     try {
       await client.logout();
       setExpired(false);
@@ -315,6 +411,9 @@ export function AuthGate({
       if (!(e instanceof PlugError && e.status === 401)) setError(String(e));
     }
   };
+  const ssoAlert = oidc?.enabled && ssoError
+    ? <Callout tone="danger" role="alert">{ssoError}</Callout>
+    : null;
   if (session && session.authenticated !== false && session.actor)
     return (
       <>
@@ -323,24 +422,35 @@ export function AuthGate({
             {error}
           </div>
         )}
+        {ssoAlert}
         {children(session, signout)}
       </>
     );
-  if (!session)
+  if (!session || autoChecking)
     return (
       <div className="flex h-full items-center justify-center text-[13px] text-muted-foreground">
-        Connecting to {client.space}…
+        {autoChecking && oidc?.enabled
+          ? `Checking ${oidc.display_name} session…`
+          : `Connecting to ${client.space}…`}
       </div>
     );
   const passkeyBlocked = tab === "passkey" && !!blocked;
   return (
     <main className="flex min-h-full items-center justify-center px-4 py-10">
       <section className="grid w-full max-w-sm gap-5">
-        <div className="flex items-center gap-2 text-[15px] font-semibold">
-          <span className="inline-flex size-7 items-center justify-center rounded-md bg-primary text-primary-foreground">
-            <Cable className="size-4" />
+        <div className="flex items-center justify-between gap-2 text-[15px] font-semibold">
+          <span className="flex items-center gap-2">
+            <span className="inline-flex size-7 items-center justify-center rounded-md bg-primary text-primary-foreground">
+              <Cable className="size-4" />
+            </span>
+            Plug
           </span>
-          Plug
+          {openSpaces && (
+            <Button variant="ghost" size="sm" onClick={openSpaces}>
+              <Layers className="size-3.5" />
+              All spaces
+            </Button>
+          )}
         </div>
         <div className="grid gap-1">
           <h1 className="text-xl font-semibold tracking-[-0.015em]">Sign in to your space</h1>
@@ -369,6 +479,20 @@ export function AuthGate({
           </Button>
         ) : (
           <>
+            {oidc?.enabled && (
+              <>
+                {ssoAlert}
+                <Button
+                  size="touch"
+                  onClick={() => {
+                    clearSsoState(scopeKey);
+                    client.startOidc(oidc.login_url);
+                  }}
+                >
+                  Sign in with {oidc.display_name}
+                </Button>
+              </>
+            )}
             <Segmented
               label="Sign-in method"
               className="w-full [&>button]:flex-1"
@@ -408,6 +532,7 @@ export function AuthGate({
                         )
                       : await client.login(value.trim());
                   setValue("");
+                  setSsoError("");
                   setSession(result.actor ? result : await client.me());
                 } catch (err) {
                   setError(String(err));
@@ -427,7 +552,7 @@ export function AuthGate({
                   autoComplete="off"
                 />
               </Label>
-              <Button type="submit" size="touch" disabled={busy || passkeyBlocked}>
+              <Button type="submit" variant={oidc?.enabled ? "secondary" : "default"} size="touch" disabled={busy || passkeyBlocked}>
                 {busy ? "Signing in…" : "Sign in"}
               </Button>
             </form>
@@ -448,6 +573,149 @@ export function AuthGate({
             </Button>
           </>
         )}
+        {error && (
+          <p role="alert" className="text-[13px] text-destructive">
+            {error}
+          </p>
+        )}
+      </section>
+    </main>
+  );
+}
+
+export function HostAuthGate({
+  offline,
+  fallbackToSpace,
+  children,
+}: {
+  offline: () => void;
+  fallbackToSpace: () => void;
+  children: (session: HostSession, logout: () => Promise<void>) => ReactNode;
+}) {
+  const [session, setSession] = useState<HostSession | null>(null);
+  const [autoChecking, setAutoChecking] = useState(false);
+  const [ssoError, setSsoError] = useState("");
+  const [error, setError] = useState("");
+  const scopeKey = "host";
+
+  useEffect(() => {
+    let active = true;
+    hostMe()
+      .then((s) => {
+        if (!active) return;
+        setSession(s);
+        if (s.authenticated) {
+          clearSsoState(scopeKey);
+          return;
+        }
+        if (s.oidc?.enabled) {
+          const { authError, ssoChecked } = consumeSsoQueryParams();
+          if (authError !== null) {
+            setSsoError(
+              authError === "not_authorized"
+                ? "Your account is not authorized yet. Ask an administrator to grant access."
+                : "SSO sign-in failed. Please try again.",
+            );
+            return;
+          }
+          if (ssoChecked) {
+            writeStorage(SSO_SILENT_PREFIX + scopeKey, "1");
+            return;
+          }
+          if (shouldAttemptSilentSso(scopeKey, authError, ssoChecked)) {
+            writeStorage(SSO_SILENT_PREFIX + scopeKey, "1");
+            setAutoChecking(true);
+            startHostOidc(s.oidc.login_url, { silent: true });
+          }
+          return;
+        }
+        fallbackToSpace();
+      })
+      .catch((err) => {
+        if (!active) return;
+        if (isLoopbackOfflineError(err)) {
+          offline();
+          return;
+        }
+        if (err instanceof PlugError && err.status === 404) {
+          fallbackToSpace();
+          return;
+        }
+        setSession({ authenticated: false });
+        setError(String(err));
+      });
+    return () => {
+      active = false;
+    };
+  }, [offline, fallbackToSpace]);
+
+  const signout = async () => {
+    markSsoSignedOut();
+    try {
+      await hostLogout();
+      setSession((prev) => ({ authenticated: false, oidc: prev?.oidc }));
+    } catch (e) {
+      if (!(e instanceof PlugError && e.status === 401)) setError(String(e));
+    }
+  };
+
+  if (session?.authenticated) {
+    return (
+      <>
+        {error && (
+          <div role="alert" className="bg-destructive/10 px-4 py-2 text-[13px] text-destructive">
+            {error}
+          </div>
+        )}
+        {children(session, signout)}
+      </>
+    );
+  }
+
+  if (!session || autoChecking) {
+    return (
+      <div className="flex h-dvh items-center justify-center text-[13px] text-muted-foreground">
+        {autoChecking && session?.oidc?.enabled
+          ? `Checking ${session.oidc.display_name} session…`
+          : "Connecting to Plug…"}
+      </div>
+    );
+  }
+
+  return (
+    <main className="flex min-h-dvh items-center justify-center px-4 py-10">
+      <section className="grid w-full max-w-sm gap-5">
+        <div className="flex items-center gap-2 text-[15px] font-semibold">
+          <span className="inline-flex size-7 items-center justify-center rounded-md bg-primary text-primary-foreground">
+            <Cable className="size-4" />
+          </span>
+          Plug
+        </div>
+        <div className="grid gap-1">
+          <h1 className="text-xl font-semibold tracking-[-0.015em]">Sign in to Plug</h1>
+          <p className="text-[13px] text-muted-foreground">
+            Sign in once to view, switch, and manage your spaces.
+          </p>
+        </div>
+        {ssoError && (
+          <Callout tone="danger" role="alert">
+            {ssoError}
+          </Callout>
+        )}
+        {session.oidc?.enabled && (
+          <Button
+            size="touch"
+            onClick={() => {
+              clearSsoState(scopeKey);
+              startHostOidc(session.oidc!.enabled ? session.oidc!.login_url : "/v1/auth/oidc/start");
+            }}
+          >
+            Sign in with {session.oidc.display_name}
+          </Button>
+        )}
+        <Button variant="ghost" size="touch" onClick={fallbackToSpace}>
+          Sign in to a specific space with Passkey or Token
+        </Button>
         {error && (
           <p role="alert" className="text-[13px] text-destructive">
             {error}

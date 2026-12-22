@@ -570,6 +570,90 @@ async fn inherited_manager_receives_one_coalesced_reference_and_human_chat() {
 }
 
 #[tokio::test]
+async fn agent_direct_message_routes_to_target_agent_and_respects_plug_only() {
+    let mut f = Fixture::new(true).await;
+    let worker = f.id("worker");
+    // A generic (non-DM) thread on an agent node does not trigger agent-direct-message.
+    f.k.invoke_plugin_command(
+        &f.actors["admin"],
+        &f.s,
+        PluginCommand {
+            plugin_id: "std.threads".into(),
+            name: "thread.open".into(),
+            params: json!({"target_id": worker, "anchor": {}, "initial_body": "note"}),
+        },
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+
+    // A direct_message thread wakes the target agent with reply target set to the thread.
+    let opened =
+        f.k.invoke_plugin_command(
+            &f.actors["admin"],
+            &f.s,
+            PluginCommand {
+                plugin_id: "std.threads".into(),
+                name: "thread.open".into(),
+                params: json!({
+                    "target_id": worker,
+                    "title": "Direct message",
+                    "anchor": {"role": "direct_message"},
+                    "initial_body": "ping"
+                }),
+            },
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    let dm_thread = opened
+        .results
+        .iter()
+        .find(|r| r.temp_key.as_deref() == Some("$thread"))
+        .and_then(|r| r.node_id)
+        .unwrap();
+    let dm_comment = opened
+        .results
+        .iter()
+        .find(|r| r.temp_key.as_deref() == Some("$comment"))
+        .and_then(|r| r.node_id)
+        .unwrap();
+
+    // An explicit Plug-only reply (`to: []`) does not wake the agent.
+    f.k.invoke_plugin_command(
+        &f.actors["admin"],
+        &f.s,
+        PluginCommand {
+            plugin_id: "std.threads".into(),
+            name: "thread.reply".into(),
+            params: json!({"thread_id": dm_thread, "body": "silent note", "to": []}),
+        },
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+
+    f.flush().await;
+    let got = f.sink.0.lock().unwrap();
+    let dms: Vec<_> = got
+        .iter()
+        .filter(|(_, v)| v["subscription_id"] == "agent-direct-message")
+        .collect();
+    assert_eq!(dms.len(), 1);
+    assert_eq!(dms[0].0, worker);
+    assert_eq!(dms[0].1["node_ids"], json!([dm_comment]));
+    assert_eq!(dms[0].1["reply"]["node_id"], json!(dm_thread));
+    assert_eq!(dms[0].1["reply"]["target"], json!("thread"));
+    assert!(
+        got.iter()
+            .all(|(_, v)| v["subscription_id"] != "task-activity-to-project-manager")
+    );
+}
+
+#[tokio::test]
 async fn routed_runtime_rule_batches_by_parent_and_keeps_paused_definition() {
     let mut f = Fixture::new(false).await;
     let parent = f.project("Parent").await;

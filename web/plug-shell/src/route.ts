@@ -19,9 +19,10 @@ export type View =
   | { name: "project"; id: string; tab: ProjectTab; mode?: WorkLayout }
   | { name: "decisions"; id?: string }
   | { name: "work"; mode: WorkLayout }
-  | { name: "activity" | "agents" | "automations" | "schedules" }
+  | { name: "activity" | "automations" | "schedules" }
+  | { name: "agents"; id?: string }
   | { name: "releases" }
-  | { name: "admin"; tool: "ontology"; overview?: boolean; type?: string; direction?: "from" | "to" }
+  | { name: "admin"; tool: "ontology" | "access"; overview?: boolean; type?: string; direction?: "from" | "to" }
   | { name: "surface"; id: string };
 
 export interface Route {
@@ -68,15 +69,19 @@ export function parseHash(hash: string): Route {
     case "work":
       route.view = { name: "work", mode: parts[1] === "list" || parts[1] === "graph" ? parts[1] : "board" };
       break;
-    case "activity": case "agents": case "automations": case "schedules":
+    case "activity": case "automations": case "schedules":
       route.view = { name: parts[0] };
+      break;
+    case "agents":
+      route.view = { name: "agents", ...(parts[1] ? { id: parts[1] } : {}) };
       break;
     case "releases":
       route.view = { name: "releases" };
       break;
     case "admin": {
+      const tool = parts[1] === "access" ? "access" : "ontology";
       const direction = params.get("direction");
-      route.view = { name: "admin", tool: "ontology", ...(params.get("overview") === "1" ? { overview: true } : {}), ...(direction === "from" || direction === "to" ? { direction } : {}), ...(params.get("type") ? { type: params.get("type")! } : {}) };
+      route.view = { name: "admin", tool, ...(tool === "ontology" && params.get("overview") === "1" ? { overview: true } : {}), ...(tool === "ontology" && (direction === "from" || direction === "to") ? { direction } : {}), ...(tool === "ontology" && params.get("type") ? { type: params.get("type")! } : {}) };
       break;
     }
     case "surface":
@@ -100,8 +105,11 @@ export function formatHash(route: Route): string {
       case "work":
         path = "/work/" + v.mode;
         break;
-      case "activity": case "agents": case "automations": case "schedules": case "releases":
+      case "activity": case "automations": case "schedules": case "releases":
         path = "/" + v.name;
+        break;
+      case "agents":
+        path = "/agents" + (v.id ? "/" + enc(v.id) : "");
         break;
       case "admin":
         path = "/admin/" + v.tool;
@@ -127,6 +135,9 @@ export function formatHash(route: Route): string {
 function isNewPage(a: Route, b: Route) {
   return (
     a.view?.name !== b.view?.name ||
+    (a.view?.name === "admin" &&
+      b.view?.name === "admin" &&
+      a.view.tool !== b.view.tool) ||
     (a.view?.name === "surface" &&
       b.view?.name === "surface" &&
       a.view.id !== b.view.id) ||

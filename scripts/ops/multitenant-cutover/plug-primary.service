@@ -1,0 +1,49 @@
+[Unit]
+Description=Plug primary ledger (multi-tenant OIDC)
+Wants=plug-origin.service
+After=network.target plug-origin.service
+StartLimitIntervalSec=120
+StartLimitBurst=4
+
+[Service]
+User=plugprimary
+Group=plugprimary
+SupplementaryGroups=plugroute
+UMask=0077
+Environment=TOKIO_WORKER_THREADS=2
+Environment=RAYON_NUM_THREADS=2
+EnvironmentFile=/etc/plug-primary/oidc.env
+WorkingDirectory=/var/lib/plug-primary
+ExecStart=/opt/plug-primary/plugd \
+  --listen 127.0.0.1:7792 \
+  --sqlite /var/lib/plug-primary/primary.sqlite \
+  --web-dir /opt/plug-primary/web \
+  --origin https://plug.buildbetter.ai \
+  --rp-id plug.buildbetter.ai \
+  --oidc-config /opt/plug-primary/oidc.json \
+  --templates-dir /opt/plug-primary/templates \
+  --hide-healthz-spaces \
+  --paseo-bin /opt/plug-primary/plug-route
+StateDirectory=plug-primary
+StateDirectoryMode=0700
+MemoryHigh=220M
+MemoryMax=300M
+MemorySwapMax=0
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectProc=invisible
+ProtectKernelTunables=true
+ProtectControlGroups=true
+ProtectKernelModules=true
+PrivateDevices=true
+LockPersonality=true
+CapabilityBoundingSet=
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

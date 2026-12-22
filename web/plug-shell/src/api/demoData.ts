@@ -388,7 +388,7 @@ export function seed() {
         environment: { enum: ["staging", "production"] },
       }),
       human: { ...type("Human", { name: text }), compose: [{ trait: "std.principal", config: {} }] },
-      agent: { ...type("Agent", { name: text }), compose: [{ trait: "std.principal", config: {} }] },
+      agent: { ...type("Agent", { name: text }), compose: [{ trait: "std.principal", config: {} }, { trait: "std.commentable", config: {} }] },
       _obligation: type("Obligation", {}),
       _surface: type("Surface", {}),
     },

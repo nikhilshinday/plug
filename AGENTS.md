@@ -40,6 +40,12 @@ Bare crate names are relative to `crates/`. Paths ending in a slash or starting 
 | `ontologies/`, `plug-ontology-bb` | Domain definitions, including the BuildBetter ontology and its bootstrap data. |
 | `plug-migrate-v1` | V1 import, source-specific ID mapping, and migration parity checks. |
 
+## Git and remote sync
+
+- Keep every mergeable unit of work in an isolated worktree and branch, pushed to `origin`, with an open pull request against `main`. Do not leave completed, mergeable work only in local branches or worktrees.
+- Keep local `main` synchronized with `origin/main`. After any merge into `main`—and before cutting a new branch or worktree—fetch and fast-forward local `main` (`git fetch origin --prune && git merge --ff-only origin/main`).
+- Never overwrite uncommitted local edits in the primary checkout; if a fast-forward would collide with local changes, surface the conflict instead of resetting or stashing user work.
+
 ## Verification
 
 Use `scripts/ci/plug-ci --certify --pr N` on a pushed PR head to run the local commit gate. See [Local CI and PR certification](engdocs/v2/LOCAL_CI.md) for exact-SHA verification, receipts and release exports.

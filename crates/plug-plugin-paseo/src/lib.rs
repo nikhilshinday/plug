@@ -16,7 +16,13 @@ pub const PROVIDER_ID: &str = "paseo";
 pub struct PaseoProvider {
     id: ProviderId,
     bin: Option<PathBuf>,
-    cache: Mutex<Option<(Instant, Vec<RuntimeAgent>)>>,
+    cache: Mutex<Option<(Instant, Vec<PaseoAgent>)>>,
+}
+
+#[derive(Clone, Debug)]
+struct PaseoAgent {
+    runtime: RuntimeAgent,
+    can_queue: bool,
 }
 
 #[derive(Deserialize)]
@@ -27,6 +33,7 @@ struct AgentRow {
     name: String,
     #[serde(default)]
     status: String,
+    archived_at: Option<String>,
     workspace_id: Option<String>,
     workspace_title: Option<String>,
 }
@@ -86,7 +93,14 @@ impl PaseoProvider {
             cache: Mutex::new(None),
         }
     }
-    async fn agents(&self) -> Result<Vec<RuntimeAgent>, AgentError> {
+    async fn agent(&self, id: &RuntimeAgentId) -> Result<PaseoAgent, AgentError> {
+        self.agents()
+            .await?
+            .into_iter()
+            .find(|a| &a.runtime.id == id)
+            .ok_or(AgentError::NotFound)
+    }
+    async fn agents(&self) -> Result<Vec<PaseoAgent>, AgentError> {
         let mut cache = self.cache.lock().await;
         if let Some((at, rows)) = &*cache
             && at.elapsed() < Duration::from_secs(5)
@@ -116,13 +130,16 @@ impl PaseoProvider {
             let Ok(id) = RuntimeAgentId::new(row.id) else {
                 continue;
             };
-            let presence = match row.status.as_str() {
-                "idle" => Presence::Idle,
-                "running" | "working" => Presence::Working,
-                "initializing" | "starting" => Presence::Starting,
-                "archived" => Presence::Archived,
-                "closed" | "offline" | "stopped" | "error" => Presence::Offline,
-                _ => Presence::Unknown,
+            // Archived rows can retain their last status. Paseo resumes a closed
+            // session on queued send even though its runtime is currently offline.
+            let (presence, can_queue) = match (row.status.as_str(), row.archived_at) {
+                ("archived", _) | (_, Some(_)) => (Presence::Archived, false),
+                ("idle", _) => (Presence::Idle, true),
+                ("running" | "working", _) => (Presence::Working, true),
+                ("initializing" | "starting", _) => (Presence::Starting, true),
+                ("closed", _) => (Presence::Offline, true),
+                ("offline" | "stopped" | "error", _) => (Presence::Offline, false),
+                _ => (Presence::Unknown, false),
             };
             let name = display_label(row.name).unwrap_or_else(|| id.as_str().to_owned());
             let mut agent = RuntimeAgent::new(id, self.id.clone(), name, presence, observed);
@@ -133,7 +150,10 @@ impl PaseoProvider {
                     .or_else(|| row.workspace_title.and_then(display_label));
                 agent.workspace = Some(WorkspaceRef::new(id, title));
             }
-            agents.push(agent);
+            agents.push(PaseoAgent {
+                runtime: agent,
+                can_queue,
+            });
         }
         *cache = Some((Instant::now(), agents.clone()));
         Ok(agents)
@@ -160,11 +180,7 @@ impl AgentMessaging for PaseoProvider {
         if msg.mode != SendMode::Queue {
             return Err(AgentError::Unsupported);
         }
-        let agent = self.inspect(to).await?;
-        if !matches!(
-            agent.presence,
-            Presence::Idle | Presence::Working | Presence::Starting
-        ) {
+        if !self.agent(to).await?.can_queue {
             return Err(AgentError::Unreachable);
         }
         let mut cmd = Command::new(self.bin.as_deref().ok_or(AgentError::Unavailable)?);
@@ -199,7 +215,7 @@ impl AgentMessaging for PaseoProvider {
             .agents()
             .await?
             .into_iter()
-            .map(|a| (a.id, a.presence))
+            .map(|a| (a.runtime.id, a.runtime.presence))
             .collect();
         Ok(ids
             .iter()
@@ -235,6 +251,7 @@ impl AgentManagement for PaseoProvider {
             .agents()
             .await?
             .into_iter()
+            .map(|a| a.runtime)
             .filter(|a| {
                 (filter.include_archived || a.presence != Presence::Archived)
                     && filter
@@ -362,11 +379,7 @@ impl AgentManagement for PaseoProvider {
         Ok(())
     }
     async fn inspect(&self, id: &RuntimeAgentId) -> Result<RuntimeAgent, AgentError> {
-        self.agents()
-            .await?
-            .into_iter()
-            .find(|a| &a.id == id)
-            .ok_or(AgentError::NotFound)
+        Ok(self.agent(id).await?.runtime)
     }
 }
 

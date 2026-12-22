@@ -19,7 +19,8 @@ export type View =
   | { name: "project"; id: string; tab: ProjectTab; mode?: WorkLayout }
   | { name: "decisions"; id?: string }
   | { name: "work"; mode: WorkLayout }
-  | { name: "activity" | "agents" | "automations" | "schedules" }
+  | { name: "activity" | "automations" | "schedules" }
+  | { name: "agents"; id?: string }
   | { name: "releases" }
   | { name: "admin"; tool: "ontology" | "access"; overview?: boolean; type?: string; direction?: "from" | "to" }
   | { name: "surface"; id: string };
@@ -68,8 +69,11 @@ export function parseHash(hash: string): Route {
     case "work":
       route.view = { name: "work", mode: parts[1] === "list" || parts[1] === "graph" ? parts[1] : "board" };
       break;
-    case "activity": case "agents": case "automations": case "schedules":
+    case "activity": case "automations": case "schedules":
       route.view = { name: parts[0] };
+      break;
+    case "agents":
+      route.view = { name: "agents", ...(parts[1] ? { id: parts[1] } : {}) };
       break;
     case "releases":
       route.view = { name: "releases" };
@@ -101,8 +105,11 @@ export function formatHash(route: Route): string {
       case "work":
         path = "/work/" + v.mode;
         break;
-      case "activity": case "agents": case "automations": case "schedules": case "releases":
+      case "activity": case "automations": case "schedules": case "releases":
         path = "/" + v.name;
+        break;
+      case "agents":
+        path = "/agents" + (v.id ? "/" + enc(v.id) : "");
         break;
       case "admin":
         path = "/admin/" + v.tool;

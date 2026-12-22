@@ -79,6 +79,7 @@ export function DiscussionTimeline({
   chatRole,
   canAttach,
   canComment = true,
+  inline = false,
 }: {
   node: GraphNode;
   discussion: DiscussionResult;
@@ -86,9 +87,11 @@ export function DiscussionTimeline({
   chatRole?: "manager_chat" | "direct_message";
   canAttach: boolean;
   canComment?: boolean;
+  inline?: boolean;
 }) {
   const role = chatRole ?? (managerChat ? "manager_chat" : undefined);
   const isChat = role !== undefined;
+  const rail = isChat && !inline;
   const { graph, client, run, refresh, session } = useWork();
   const queue = useAttachments(client, canAttach ? node.id : undefined);
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
@@ -129,8 +132,8 @@ export function DiscussionTimeline({
   ].sort((a, b) => (a.node.created_at_ms ?? 0) - (b.node.created_at_ms ?? 0));
   const feed = useRef<HTMLOListElement>(null);
   useEffect(() => {
-    if (isChat && feed.current) feed.current.scrollTop = feed.current.scrollHeight;
-  }, [isChat, events.length]);
+    if (rail && feed.current) feed.current.scrollTop = feed.current.scrollHeight;
+  }, [rail, events.length]);
   useEffect(() => {
     if (posted && queue.files.every((f) => f.attached)) {
       queue.clear();
@@ -277,12 +280,10 @@ export function DiscussionTimeline({
               aria-label={role === "direct_message" ? "Direct message" : role === "manager_chat" ? "Project message" : "Comment"}
               aria-description={settings.types?.size === 0 ? undefined : "Type @ to mention a person or graph node."}
               placeholder={
-                isChat
+                role === "direct_message" ? "Write a message…" : isChat
                   ? delivery.recipient
                     ? "Message " + delivery.recipient + "…"
-                    : role === "direct_message"
-                      ? "Message " + nameOf(node) + "…"
-                      : "Post to project discussion…"
+                    : "Post to project discussion…"
                   : replyTo
                     ? "Write a reply…"
                     : "Leave a comment…"
@@ -432,10 +433,10 @@ export function DiscussionTimeline({
   return (
     <section
       aria-label={role === "direct_message" ? "Direct messages" : role === "manager_chat" ? "Project discussion" : "Discussion"}
-      className={isChat ? "chat-layout" : "grid min-w-0 gap-3"}
+      className={rail ? "chat-layout" : "grid min-w-0 gap-3"}
     >
       {!isChat && <h3 className="text-sm font-medium">Discussion</h3>}
-      {discussion.status === "error" && canComment && (
+      {discussion.status === "error" && (canComment || isChat) && (
         <p
           role="alert"
           className={`min-w-0 break-words rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive${isChat ? " mx-4 mt-3" : ""}`}
@@ -448,18 +449,19 @@ export function DiscussionTimeline({
       )}
       <ol
         ref={feed}
-        className={isChat ? "comment-list rail-thread" : "comment-list"}
+        className={rail ? "comment-list rail-thread" : "comment-list"}
         aria-label={isChat ? "Chat messages" : "Comments, oldest first"}
       >
         {events.filter((e) => !parents.has(e.node.id)).map((e) => renderComment(e, replies.get(e.node.id)))}
-        {!events.length && (
+        {!events.length && discussion.status !== "error" && (
           <li className="text-xs text-muted-foreground">
-            {canComment && discussion.status === "loading" ? "Loading discussion…" : "No messages yet."}
+            {(canComment || isChat) && discussion.status === "loading" ? "Loading discussion…" :
+              role === "direct_message" ? "No direct messages in Plug yet." : "No messages yet."}
           </li>
         )}
       </ol>
-      {!events.some((event) => event.node.id === replyTo) && (
-        <div className={isChat ? "rail-composer" : "composer-row"}>
+      {(canAttach || canComment) && !events.some((event) => event.node.id === replyTo) && (
+        <div className={rail ? "rail-composer" : isChat ? "min-w-0" : "composer-row"}>
           {!isChat && <Avatar node={session.principal_node} fallback={session.actor?.id || "You"} size="md" />}
           {composer}
         </div>

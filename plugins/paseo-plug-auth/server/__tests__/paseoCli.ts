@@ -20,6 +20,7 @@ shift 2
 case "$1" in
   daemon) test "$*" = "daemon status --json"; /bin/cat "$PASEO_HOME/status" ;;
   --json) test "$*" = "--json ls"; /bin/cat "$PASEO_HOME/agents" ;;
+  logs) test "$*" = "logs --json --filter text made"; /bin/cat "$PASEO_HOME/history" ;;
   workspace) test "$*" = "workspace --json ls"; /bin/cat "$PASEO_HOME/workspaces" ;;
   provider)
     case "$*" in

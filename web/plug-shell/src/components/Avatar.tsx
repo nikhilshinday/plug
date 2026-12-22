@@ -10,12 +10,13 @@ interface AvatarProps {
   identity?: string;
   agent?: boolean;
   full?: boolean;
+  wrap?: boolean;
   size?: "xs" | "sm" | "md";
   decorative?: boolean;
   title?: string;
 }
 
-export function Avatar({ node, fallback, identity, agent, full, size = "sm", decorative, title }: AvatarProps) {
+export function Avatar({ node, fallback, identity, agent, full, wrap, size = "sm", decorative, title }: AvatarProps) {
   const name = node ? nameOf(node) : fallback;
   const photo = field(node, "avatar_url");
   const [failed, setFailed] = useState("");
@@ -30,10 +31,10 @@ export function Avatar({ node, fallback, identity, agent, full, size = "sm", dec
   const id = node?.id ?? identity ?? name;
   let hash = 0;
   for (const c of id) hash = (Math.imul(hash, 31) + c.charCodeAt(0)) >>> 0;
-  const isAgent = node ? node.node_type === "agent" : agent;
+  const isAgent = agent ?? node?.node_type === "agent";
   const description = title ?? (isAgent ? name + " · agent" : name);
   return (
-    <span className="inline-flex min-w-0 items-center gap-1.5 align-middle" title={description}>
+    <span className={cn("inline-flex min-w-0 max-w-full items-center gap-1.5 align-middle", !full && "shrink-0", wrap && "items-start")} title={description}>
       <span
         className={cn("principal-avatar", "principal-avatar-" + size, isAgent && "principal-avatar-agent")}
         style={{ "--avatar-hue": (hash % 12) * 30 } as CSSProperties}
@@ -47,7 +48,7 @@ export function Avatar({ node, fallback, identity, agent, full, size = "sm", dec
           initials
         )}
       </span>
-      {full && <span className="truncate">{name}{isAgent && <span className="sr-only"> (agent)</span>}</span>}
+      {full && <span className={wrap ? "min-w-0 whitespace-normal wrap-anywhere" : "truncate"}>{name}{isAgent && <span className="sr-only"> (agent)</span>}</span>}
     </span>
   );
 }

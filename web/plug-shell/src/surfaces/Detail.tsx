@@ -44,6 +44,8 @@ import { Label, NativeSelect } from "../components/ui/input";
 import { Markdown } from "../components/ui/markdown";
 import { Textarea } from "../components/ui/textarea";
 import { useWork } from "../workspace";
+import { agentBinding } from "../plugins/agentBinding";
+import { AgentConversations, AgentProfile } from "../plugins/agentProfile";
 import SchemaForm from "./SchemaForm";
 
 function editText(room: Y.Doc, next: string) {
@@ -356,10 +358,12 @@ function Relations({ node, onOpenGraph }: DetailProps) {
   );
 }
 export default function Detail({ node, onOpenGraph }: DetailProps) {
-  const { graph, client, run, session, inspect, headRev, openDecision } = useWork();
+  const { graph, client, run, session, inspect, headRev, openDecision, plugins } = useWork();
   const [editing, setEditing] = useState(false);
   const type = graph.ontology.node_types[node.node_type],
     traits = type?.compose?.map((c) => c.trait) ?? [];
+  const binding = agentBinding(graph.ontology, node.node_type);
+  const agent = plugins.includes("plug.agents") && (binding || node.node_type === "agent");
   const canComment = traits.includes("std.commentable");
   const canAttach = traits.includes("std.attachable");
   const discussion = useDiscussion(client, canComment ? node.id : undefined, node.rev);
@@ -379,7 +383,7 @@ export default function Detail({ node, onOpenGraph }: DetailProps) {
     | Record<string, Fields>
     | undefined;
   return (
-    <div className="grid min-w-0 w-full grid-cols-1 gap-6">
+    <div className={agent ? "grid min-w-0 w-full grid-cols-1 gap-4" : "grid min-w-0 w-full grid-cols-1 gap-6"}>
       {pending.map((o) => (
         <Callout key={o.id} tone="attention" icon={<Hand />} role="note">
           <strong className="font-semibold">Decision needed</strong>
@@ -400,9 +404,11 @@ export default function Detail({ node, onOpenGraph }: DetailProps) {
       ))}
       <header className="grid min-w-0 grid-cols-1 gap-2.5">
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
-          <Ticket>{ticket(node)}</Ticket>
-          <span>· {type?.display_name || humanize(node.node_type)}</span>
-          {indexedAliases(graph, node).map(([k, v]) => (
+          {!agent && <Ticket>{ticket(node)}</Ticket>}
+          <span>{!agent && "· "}{type?.display_name || humanize(node.node_type)}</span>
+          {agent && field(node, "role") && <span>· {humanize(field(node, "role"))}</span>}
+          {agent && node.fields.active === false && <Badge>Inactive</Badge>}
+          {indexedAliases(graph, node).filter(([k]) => !binding?.fields.has(k)).map(([k, v]) => (
             <span key={k} className="break-all">
               · {humanize(k)} {v}
             </span>
@@ -414,9 +420,9 @@ export default function Detail({ node, onOpenGraph }: DetailProps) {
           </Button>
         </div>
         <h2 className="break-words text-[20px] leading-tight font-semibold tracking-[-0.015em] desk:text-[21px]">
-          {node.node_type === "agent" || node.node_type === "human" ? <Avatar node={node} size="md" full /> : nameOf(node)}
+          {agent || node.node_type === "agent" || node.node_type === "human" ? <Avatar node={node} agent={!!binding || node.node_type === "agent"} size="md" full wrap /> : nameOf(node)}
         </h2>
-        <div className="flex flex-wrap items-center gap-3">
+        {(!agent || field(node, "state")) && <div className="flex flex-wrap items-center gap-3">
           <StateBadge state={field(node, "state")} className="text-[13px]" />
           {node.node_type === "task" && (
             <>
@@ -424,13 +430,14 @@ export default function Detail({ node, onOpenGraph }: DetailProps) {
               <Kind node={node} />
             </>
           )}
-        </div>
+        </div>}
       </header>
       {editing && (
         <div className="min-w-0 rounded-lg border border-border bg-card p-4">
           <SchemaForm node={node} type={node.node_type} done={() => setEditing(false)} />
         </div>
       )}
+      {agent && <AgentProfile node={node} />}
       {richFields.map((k) => (
         <Description key={k} node={node} rich fieldKey={k} />
       ))}
@@ -439,6 +446,8 @@ export default function Detail({ node, onOpenGraph }: DetailProps) {
           <Description node={node} rich={false} fieldKey="description" />
         )}
       {["task", "release", "project", "milestone"].includes(node.node_type) && <Relations node={node} onOpenGraph={onOpenGraph} />}
+      {agent && canComment && <AgentConversations key={JSON.stringify([client.space, session.actor?.id, node.id])}
+        node={node} discussion={discussion} details canAttach={canAttach} active={node.fields.active !== false} />}
       <Suspense fallback={null}>
         <NodeHistoryPanel nodeId={node.id} client={client} graph={graph} headRev={headRev} onInspectNode={inspect} />
       </Suspense>
@@ -515,7 +524,7 @@ export default function Detail({ node, onOpenGraph }: DetailProps) {
           </ul>
         </section>
       )}
-      {(canAttach || canComment) && <DiscussionTimeline node={node} discussion={discussion} canAttach={canAttach} canComment={canComment} />}
+      {!(agent && canComment) && (canAttach || canComment) && <DiscussionTimeline node={node} discussion={discussion} canAttach={canAttach} canComment={canComment} />}
     </div>
   );
 }

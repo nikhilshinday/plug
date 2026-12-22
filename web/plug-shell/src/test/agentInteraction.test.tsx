@@ -145,6 +145,12 @@ it("shows possible links separately from the recipient link in global and projec
   queries(w, () => ({ rules: [rule], subscriptions: [], providers: [provider] }));
   const view = renderWork(w, <AutomationsView />);
   const links = within(await screen.findByRole("list", { name: "Possible links" }));
+  expect(screen.getByRole("heading", { name: "Task activity" })).toBeTruthy();
+  const triggers = within(screen.getByRole("group", { name: "Trigger" }));
+  expect(triggers.getByText("Watch")).toBeTruthy();
+  expect(triggers.getByText("Issue, Comment, Milestone")).toBeTruthy();
+  expect(triggers.getByText("Updated")).toBeTruthy();
+  expect(screen.getByRole("group", { name: "Delivery" }).textContent).toContain("Agent · Test provider");
   const rows = links.getAllByRole("listitem");
   expect(rows).toHaveLength(5);
   expect(rows[0].textContent).toMatch(/Comment.*in thread.*Comment Thread/);
@@ -181,6 +187,21 @@ it("explains parent starts, multiple matching levels and undeclared links withou
   expect(screen.getByText("Unknown target")).toBeTruthy();
   expect(screen.getByText(/first 2 matching levels/)).toBeTruthy();
   expect(within(screen.getByRole("list", { name: "Recipient links" })).getAllByRole("listitem")).toHaveLength(2);
+});
+
+it("keeps the full filter available when a rule has additional criteria", async () => {
+  const w = await demoWork({ plugins: ["plug.subscriptions"] });
+  const byAgent = 'commit.principal_id != null && [node_get(commit.principal_id)].exists(p, p != null && p.type == "agent")';
+  const rule = {
+    id: "filtered", label: "Filtered activity", sink: "pull", coalesce_ms: 1000, max_per_hour: 10,
+    watch: { node_types: [], events: [] }, expr: byAgent + ' && node.id == "surfaces"',
+  };
+  queries(w, () => ({ rules: [rule], subscriptions: [] }));
+  renderWork(w, <AutomationsView />);
+  const control = await screen.findByText("Custom condition");
+  expect(screen.queryByText("By agents")).toBeNull();
+  fireEvent.click(control);
+  expect(screen.getByText(rule.expr).closest("details")?.open).toBe(true);
 });
 
 it("shows only recipient links for a direct lookup and handles unrestricted source types", async () => {

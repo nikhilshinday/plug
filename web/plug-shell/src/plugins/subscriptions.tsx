@@ -1,7 +1,7 @@
 import { Avatar } from "../components/Avatar";
 import { PrincipalPicker, principalOption } from "../components/PrincipalPicker";
 import { Fragment, useRef, useState } from "react";
-import { ArrowRight, ChevronRight } from "lucide-react";
+import { ArrowRight, ChevronRight, Network, Plus, Send } from "lucide-react";
 import type { Fields, GraphNode } from "../api/types";
 import { randomId } from "../api/plugClient";
 import { Badge } from "../components/ui/badge";
@@ -103,7 +103,7 @@ function RuleRoute({ route, channel }: { route: Route; channel: string }) {
             href={formatHash({ project, milestone, node: "", view: { name: "admin", tool: "ontology", type, direction: side } })}
             title={title}
             aria-label={title}
-            className="max-w-full rounded-md border border-border bg-muted px-1.5 py-1 font-medium hover:border-ring hover:underline @lg:px-2 @lg:py-0.5"
+            className="inline-flex min-h-8 max-w-full items-center rounded-md border border-border bg-muted/60 px-1 py-1 font-medium hover:border-ring hover:text-state-review hover:underline focus-visible:outline-ring desk:min-h-7 @lg:px-2"
           >
             {name}
           </a>
@@ -114,16 +114,16 @@ function RuleRoute({ route, channel }: { route: Route; channel: string }) {
 
   function links(keys: string[], label: string) {
     return (
-      <ul aria-label={label} className="grid gap-y-1.5">
+      <ul aria-label={label} className="grid min-w-0 grid-cols-1 gap-y-2">
         {[...new Set(keys)].map((key) => (
-          <li key={key} className="grid grid-cols-3 items-center gap-1.5 @xs:grid-cols-[1fr_1fr_1.35fr] @lg:grid-cols-[11rem_10rem_minmax(0,1fr)]">
+          <li key={key} className="grid grid-cols-[1fr_1fr_1.12fr] items-center gap-1.5 @xs:grid-cols-[1fr_1fr_1.35fr] @lg:grid-cols-[9rem_9rem_minmax(0,1fr)] @3xl:grid-cols-[11rem_10rem_minmax(0,1fr)]">
             <div className="flex flex-wrap items-center gap-1 @lg:after:flex-1 @lg:after:border-t @lg:after:border-border-strong">
               {types(key, "from")}
             </div>
             <div className="flex min-w-0 items-center gap-1 text-subtle-foreground">
-              <span>{relationshipLabel(key, relationships)}</span>
-              <span className="hidden flex-1 border-t border-border-strong @lg:block" />
-              <ArrowRight className="size-3.5 shrink-0 text-muted-foreground @lg:size-4" aria-hidden />
+              <span className="min-w-0">{relationshipLabel(key, relationships)}</span>
+              <span className="flex-1 border-t border-border-strong" />
+              <ArrowRight className="size-3.5 shrink-0 text-state-review @lg:size-4" aria-hidden />
             </div>
             <div className="flex flex-wrap items-center gap-1">{types(key, "to")}</div>
           </li>
@@ -133,29 +133,29 @@ function RuleRoute({ route, channel }: { route: Route; channel: string }) {
   }
 
   return (
-    <div className="@container grid gap-2 text-xs">
+    <div className="@container grid min-w-0 grid-cols-1 gap-3 text-xs">
       {route.along.length > 0 && (
-        <details open className="group">
-          <summary className="flex cursor-pointer list-none flex-wrap items-center gap-x-2 gap-y-1 py-1">
-            <span className="flex items-center gap-1 font-semibold">
-              <ChevronRight className="size-3.5 group-open:rotate-90" aria-hidden />
-              Possible links
-            </span>
-            <span className="text-muted-foreground">
-              {parentsOnly ? "Skip the changed item and start one link away." : "Check the changed item first, then follow any matching link."}
-            </span>
+        <details open className="group min-w-0">
+          <summary className="flex min-h-11 cursor-pointer list-none items-center gap-2 desk:min-h-8">
+            <Network className="size-4 shrink-0 text-muted-foreground" />
+            <span className="text-[13px] font-semibold">Possible links</span>
+            <ChevronRight className="ml-auto size-4 shrink-0 text-muted-foreground group-open:rotate-90" />
           </summary>
-          <div className="pt-1.5">{links(route.along, "Possible links")}</div>
+          <p className="mb-2 leading-5 text-muted-foreground">
+            {parentsOnly ? "Skip the changed item and start one link away." : "Check the changed item first, then follow any matching link."}
+          </p>
+          {links(route.along, "Possible links")}
         </details>
       )}
-      <div className="grid gap-2 border-t border-border pt-2">
+      <div role="group" aria-label="Delivery" className="grid min-w-0 grid-cols-1 gap-2 not-first:border-t not-first:border-border not-first:pt-3">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-          <span className="font-semibold">
+          <span className="flex items-center gap-2 text-[13px] font-semibold">
+            <Send className="size-4 shrink-0 text-muted-foreground" />
             {!route.along.length
               ? parentsOnly ? "No parent links configured" : "Recipients on the changed item"
               : levels === 1 ? "Recipients at the nearest matching level" : `Recipients at the first ${levels} matching levels`}
           </span>
-          <span className="text-muted-foreground">{channel}</span>
+          <span className="text-subtle-foreground @lg:ml-auto">{channel}</span>
         </div>
         {links(route.recipient_edges, "Recipient links")}
       </div>
@@ -180,13 +180,11 @@ function RuleCard({
   const expression = rule.expr || rule.when || "true";
   const agentCondition = graph.ontology.plugins?.[plugin]?.agent_when;
   const condition =
-    expression === agentCondition || expression.includes(conditionExpression("agent"))
+    expression === agentCondition || expression === conditionExpression("agent")
       ? "By agents"
-      : expression.includes(conditionExpression("human"))
+      : expression === conditionExpression("human")
         ? "By humans"
-        : expression === "true"
-          ? ""
-          : "When the rule condition matches";
+        : undefined;
   const channel =
     rule.sink === "pull"
       ? "Plug inbox"
@@ -194,54 +192,77 @@ function RuleCard({
         ? "Agent" + (providers.length ? " · " + providers.join(", ") : "")
         : humanize(rule.sink);
   return (
-    <li className="grid min-w-0 grid-cols-1 gap-2 rounded-lg border border-border bg-card p-3 text-sm [overflow-wrap:anywhere]">
-      <div className="flex flex-wrap items-center gap-2">
-        <strong>{rule.label}</strong>
-        <Badge tone={rule.paused ? "neutral" : "success"}>{rule.paused ? "Paused" : "Active"}</Badge>
-      </div>
-      <p>
-        {types.join(", ") || "Any node"} ·{" "}
-        {rule.watch.events.map((e) => events[e] || humanize(e)).join(", ") || "Any change"}
-        {condition && " · " + condition}
-      </p>
-      {route ? <RuleRoute route={route} channel={channel} /> : (
-        <p className="text-muted-foreground">
-          {rule.subscriber_id ? (
-            <>Notify <NodeLink principal id={rule.subscriber_id} /></>
-          ) : "Recipients selected by the space rule"} · {channel}
-        </p>
-      )}
-      <p className="text-xs text-muted-foreground">
-        {rule.anchor_id ? (
-          <>
-            Within <NodeLink id={rule.anchor_id} /> ·{" "}
-          </>
-        ) : null}
-        Group for {rule.coalesce_ms / 1000}s · Up to {rule.max_per_hour} per hour
-        {rule.reply &&
-          " · Reply on " + (rule.reply.target === "node" ? "the changed node" : "the " + rule.reply.target)}
-      </p>
-      {rule.instruction && (
-        <details className="text-xs">
-          <summary>Delivery instruction</summary>
-          <p className="mt-1 whitespace-pre-wrap">{rule.instruction}</p>
-        </details>
-      )}
-      {rule.source === "runtime" && (
-        <div className="flex gap-2">
-          <Button
-            size="xs"
-            variant="outline"
-            disabled={disabled}
-            onClick={() => change(rule, rule.paused ? "resume" : "pause")}
-          >
-            {rule.paused ? "Resume" : "Pause"}
-          </Button>
-          <Button size="xs" variant="ghost" disabled={disabled} onClick={() => change(rule, "unsubscribe")}>
-            Delete
-          </Button>
+    <li className="@container/rule min-w-0 rounded-xl border border-border bg-card text-sm wrap-anywhere">
+      <div className={"grid min-w-0 grid-cols-1 gap-3 p-3 @md/rule:p-4 " +
+        (route ? "@[52rem]/rule:grid-cols-[16rem_minmax(0,1fr)] @[52rem]/rule:grid-rows-[auto_1fr] @[52rem]/rule:gap-x-6 @[52rem]/rule:gap-y-4 @[52rem]/rule:p-5" : "")}>
+        <div className="grid min-w-0 grid-cols-1 content-start gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="text-base font-semibold tracking-tight">{rule.label}</h3>
+            <Badge tone={rule.paused ? "neutral" : "success"}>{rule.paused ? "Paused" : "Active"}</Badge>
+          </div>
+          <dl role="group" aria-label="Trigger" className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1.5 text-[13px] leading-5">
+            <dt className="text-muted-foreground">Watch</dt>
+            <dd>{types.join(", ") || "Any node"}</dd>
+            <dt className="text-muted-foreground">Events</dt>
+            <dd>{rule.watch.events.map((e) => events[e] || humanize(e)).join(", ") || "Any change"}</dd>
+            {expression !== "true" && <>
+              <dt className="text-muted-foreground">Filter</dt>
+              <dd>{condition ?? (
+                <details>
+                  <summary className="cursor-pointer">Custom condition</summary>
+                  <code className="mt-1 block text-xs whitespace-pre-wrap">{expression}</code>
+                </details>)}</dd>
+            </>}
+            {rule.anchor_id && <>
+              <dt className="text-muted-foreground">Within</dt>
+              <dd><NodeLink id={rule.anchor_id} /></dd>
+            </>}
+          </dl>
         </div>
-      )}
+        {route ? (
+          <div className="min-w-0 border-t border-border pt-1 @[52rem]/rule:col-start-2 @[52rem]/rule:row-span-2 @[52rem]/rule:row-start-1 @[52rem]/rule:border-t-0 @[52rem]/rule:border-l @[52rem]/rule:pt-0 @[52rem]/rule:pl-6">
+            <RuleRoute route={route} channel={channel} />
+          </div>
+        ) : (
+          <p className="text-[13px] text-subtle-foreground">
+            {rule.subscriber_id ? (
+              <>Notify <NodeLink principal id={rule.subscriber_id} /></>
+            ) : "Recipients selected by the space rule"} · {channel}
+          </p>
+        )}
+        <div className="flex min-w-0 flex-wrap content-start items-center gap-x-4 gap-y-1 border-t border-border pt-3 text-xs">
+          <p className="leading-5 text-muted-foreground">
+            Group for {rule.coalesce_ms / 1000}s · Up to {rule.max_per_hour} per hour
+            {rule.reply && <span className="block">
+              Reply on {rule.reply.target === "node" ? "the changed node" : "the " + rule.reply.target}
+            </span>}
+          </p>
+          {rule.instruction && (
+            <details className="group min-w-0 open:w-full">
+              <summary className="flex min-h-11 cursor-pointer list-none items-center gap-1 font-medium text-subtle-foreground desk:min-h-8">
+                <ChevronRight className="size-3.5 group-open:rotate-90" />Delivery instruction
+              </summary>
+              <p className="text-[13px] leading-5 whitespace-pre-wrap">{rule.instruction}</p>
+            </details>
+          )}
+          {rule.source === "runtime" && (
+            <div className="ml-auto flex gap-2">
+              <Button
+                size="xs"
+                className="max-desk:min-h-11"
+                variant="outline"
+                disabled={disabled}
+                onClick={() => change(rule, rule.paused ? "resume" : "pause")}
+              >
+                {rule.paused ? "Resume" : "Pause"}
+              </Button>
+              <Button size="xs" className="max-desk:min-h-11" variant="ghost" disabled={disabled} onClick={() => change(rule, "unsubscribe")}>
+                Delete
+              </Button>
+            </div>
+          )}
+        </div>
+      </div>
     </li>
   );
 }
@@ -679,40 +700,24 @@ function Rules({ project }: { project?: GraphNode }) {
     else void change(action, { id: r.id, subscriber_id: r.subscriber_id });
   };
   return (
-    <section className="grid min-w-0 content-start gap-3 p-4" aria-label={project ? "Project rules" : "Automations"}>
-      <h2 className="text-lg font-semibold">{project ? "Project rules" : "Automations"}</h2>
-      <div className="flex flex-wrap gap-2">
-        {[
-          ["rules", "Rules"],
-          ["audit", "Delivery Audit Log"],
-        ].map(([id, title]) => (
-          <Button
-            key={id}
-            size="sm"
-            aria-pressed={tab === id}
-            variant={tab === id ? "secondary" : "ghost"}
-            onClick={() => setTab(id)}
-          >
-            {title}
-          </Button>
-        ))}
-      </div>
-      {error && (
-        <p role="alert" className="text-sm text-destructive">
-          {error}
-        </p>
-      )}
-      {tab === "audit" ? (
-        <DeliveryAudit project={project} />
-      ) : (
-        <>
-          <div className="flex gap-2">
-            <Button size="sm" onClick={() => setBuilder(true)}>
-              New rule
+    <section className="@container grid min-w-0 grid-cols-1 content-start gap-4 px-3 py-4 desk:px-5" aria-label={project ? "Project rules" : "Automations"}>
+      <h2 className={project ? "text-lg font-semibold" : "sr-only"}>{project ? "Project rules" : "Automations"}</h2>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div role="group" aria-label="Automation views" className="flex gap-1">
+          <Button size="sm" className="max-desk:min-h-11" aria-pressed={tab === "rules"}
+            variant={tab === "rules" ? "secondary" : "ghost"} onClick={() => setTab("rules")}>Rules</Button>
+          <Button size="sm" className="max-desk:min-h-11" aria-label="Delivery Audit Log" aria-pressed={tab === "audit"}
+            variant={tab === "audit" ? "secondary" : "ghost"} onClick={() => setTab("audit")}>Delivery log</Button>
+        </div>
+        {tab === "rules" && (
+          <div className="flex items-center gap-2">
+            <Button size="sm" className="max-desk:min-h-11" onClick={() => setBuilder(true)}>
+              <Plus className="hidden @xs:block" />New rule
             </Button>
             {project && watchId && (
               <Button
                 size="sm"
+                className="max-desk:min-h-11"
                 variant="outline"
                 disabled={busy || !list?.data}
                 onClick={() =>
@@ -732,6 +737,17 @@ function Rules({ project }: { project?: GraphNode }) {
               </Button>
             )}
           </div>
+        )}
+      </div>
+      {error && (
+        <p role="alert" className="text-sm text-destructive">
+          {error}
+        </p>
+      )}
+      {tab === "audit" ? (
+        <DeliveryAudit project={project} />
+      ) : (
+        <>
           {builder && (
             <RuleBuilder
               project={project}
@@ -746,7 +762,7 @@ function Rules({ project }: { project?: GraphNode }) {
           ) : !rules?.data || !list?.data ? (
             <p role="status">Loading rules…</p>
           ) : (
-            <ul className="grid gap-2">
+            <ul className="grid grid-cols-1 gap-4">
               {visible.length ? (
                 visible.map((r) => (
                   <RuleCard

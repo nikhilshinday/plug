@@ -13,8 +13,8 @@ export interface Work {
   milestone: string;
   /** Run a write; on failure the shell shows its error banner. */
   run: (action: () => Promise<unknown>) => Promise<boolean>;
-  /** Open the detail drawer for a node. */
-  inspect: (node: GraphNode) => void;
+  /** Open the detail drawer. Follow a link to keep the source panel available on Back. */
+  inspect: (node: GraphNode, options?: { follow?: boolean }) => void;
   create: (type?: string, scope?: { project: string; milestone?: string }) => void;
   stepUp: (r: StepRequest) => void;
   /** Jump to an obligation in Decisions. */

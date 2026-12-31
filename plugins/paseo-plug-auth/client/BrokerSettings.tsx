@@ -68,6 +68,27 @@ function Form({ settings, theme }: { settings: Ready; theme: Theme }) {
         <Switch accessibilityLabel={label} value={draft[key]} onValueChange={value => setDraft({ ...draft, [key]: value })} />
       </View>;
     })}
+    <Text style={{ color: colors.foreground }}>Read-only conversation sharing</Text>
+    <Text style={{ color: colors.foregroundMuted }}>
+      Each reader can request all past and future user and assistant text for one session, including private content.
+      Sharing also requires permission in the Plug space. Remove a reader and save to revoke access.
+    </Text>
+    {draft.conversationShares.map((share, i) => {
+      const update = (key: keyof typeof share) => (value: string) => setDraft({ ...draft,
+        conversationShares: draft.conversationShares.map((s, j) => i === j ? { ...s, [key]: value.trim() } : s) });
+      return <View key={i} style={{ gap: 8 }}>
+        <Text style={{ color: colors.foreground }}>{share.server} · {share.space}</Text>
+        {field("Paseo host ID", share.host, update("host"))}
+        {field("Paseo agent ID", share.session, update("session"))}
+        {field("Plug agent node ID", share.agent, update("agent"))}
+        {field("Plug reader node ID", share.reader, update("reader"))}
+        <Button label="Remove reader" theme={theme} onPress={() => setDraft({ ...draft,
+          conversationShares: draft.conversationShares.filter((_, j) => i !== j) })} />
+      </View>;
+    })}
+    <Button label="Add conversation reader" theme={theme} onPress={() => setDraft({ ...draft,
+      conversationShares: [...draft.conversationShares, { server: draft.plugServerUrl, space: draft.spaceId,
+        host: "", session: "", agent: "", reader: "" }] })} />
     {Boolean(error || settings.saveError) && <Text style={{ color: colors.statusDanger }}>{error || settings.saveError}</Text>}
     <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
       <Button label="Save" theme={theme} onPress={save} disabled={settings.saving} />

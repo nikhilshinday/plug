@@ -20,6 +20,7 @@ export interface ActivityViewProps {
 }
 export interface NodeHistoryPanelProps extends Omit<ActivityViewProps, "scopeNodeId" | "placementEdges"> {
   nodeId: string;
+  label?: string;
 }
 const EMPTY: readonly string[] = [];
 
@@ -147,10 +148,10 @@ function feedKey(client: ActivityClient, root?: string) {
 export function ActivityView(props: ActivityViewProps) {
   return <FeedControls key={feedKey(props.client, props.scopeNodeId)} {...props} />;
 }
-export function NodeHistoryPanel({ nodeId, ...props }: NodeHistoryPanelProps) {
+export function NodeHistoryPanel({ nodeId, label = "History", ...props }: NodeHistoryPanelProps) {
   const [open, setOpen] = useState(false);
   return <details className="activity-history" onToggle={e => setOpen(e.currentTarget.open)}>
-    <summary>History</summary>
+    <summary className="min-h-11 py-3 text-[13px] font-medium text-subtle-foreground">{label}</summary>
     {open && <FeedControls key={feedKey(props.client, nodeId)} {...props} scopeNodeId={nodeId} compact />}
   </details>;
 }

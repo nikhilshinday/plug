@@ -1,6 +1,7 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Activity as PanelActivity, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
+  ArrowLeft,
   Bot,
   Workflow,
   CalendarClock,
@@ -363,14 +364,23 @@ function Shell({
   }, []);
   const graphMode = (route.view?.name === "work" || route.view?.name === "project" && route.view.tab === "work") && route.view.mode === "graph";
   const drawerId = graphMode ? route.detail : route.node;
-  const inspect = useCallback(
-    (n: GraphNode) => {
-      detailPushed.current = !drawerId;
-      navigate(graphMode ? { detail: n.id } : { node: n.id });
+  const origin = history.state?.detailOrigin;
+  const previousDetail = drawerId && origin?.to === drawerId && origin?.space === client.space && origin.from !== drawerId
+    ? graph?.byId.get(origin.from) : undefined;
+  const inspect = useCallback<Work["inspect"]>(
+    (n, options) => {
+      const next = graphMode ? { detail: n.id } : { node: n.id };
+      if (options?.follow && drawerId && drawerId !== n.id) {
+        navigate(next, { replace: false, state: { detailOrigin: { space: client.space, from: drawerId, to: n.id } } });
+      } else {
+        detailPushed.current = !drawerId;
+        navigate(next);
+      }
     },
-    [navigate, drawerId, graphMode],
+    [navigate, drawerId, graphMode, client.space],
   );
   const closeDetail = () => {
+    if (previousDetail) return history.back();
     if (detailPushed.current) {
       detailPushed.current = false;
       history.back();
@@ -847,19 +857,30 @@ function Shell({
           </Dialog>
           <Sheet open={!!drawerId} onOpenChange={(o) => !o && closeDetail()}>
             <SheetContent side={desktop ? "right" : "bottom"} className={desktop ? undefined : "h-[92dvh]"} aria-describedby={undefined}>
-              <SheetHeader className="border-b border-border">
+              <SheetHeader className="border-b border-border py-0">
                 <SheetTitle className="flex items-center gap-2 text-[13px] font-medium text-muted-foreground">
-                  Details
-                  {detailNode && <span className="font-mono text-xs">{ticket(detailNode)}</span>}
+                  {previousDetail ? <Button autoFocus variant="ghost" size="sm" className="-ml-2 min-w-0 shrink max-desk:min-h-11"
+                    title={"Back to " + nameOf(previousDetail)} onClick={() => history.back()}>
+                    <ArrowLeft /><span className="truncate">Back to {nameOf(previousDetail)}</span>
+                  </Button> : "Details"}
+                  {detailNode && !previousDetail && <span className="truncate font-mono text-xs" title={ticket(detailNode)}>{ticket(detailNode)}</span>}
                 </SheetTitle>
               </SheetHeader>
-              <SheetBody className="pt-4 desk:px-6">
-                {!detailNode && <p role="status">{fetched ? "This item is unavailable." : "Loading item…"}</p>}
-                {detailNode && <Detail key={detailNode.id} node={detailNode} onOpenGraph={id => {
-                  detailPushed.current = false;
-                  go({name: "work", mode: "graph"}, {project: "", milestone: "", node: id});
-                }} />}
-              </SheetBody>
+              {/* Keep only the immediate source panel, with its scroll position and
+                  draft in memory. Hidden panels pause their subscriptions. */}
+              {[previousDetail, detailNode].map(node => node && (
+                <PanelActivity key={node.id} mode={node === detailNode ? "visible" : "hidden"}>
+                  <SheetBody className="pt-4 desk:px-6">
+                    <Detail node={node} onOpenGraph={id => {
+                      detailPushed.current = false;
+                      go({name: "work", mode: "graph"}, {project: "", milestone: "", node: id});
+                    }} />
+                  </SheetBody>
+                </PanelActivity>
+              ))}
+              {!detailNode && <SheetBody className="pt-4 desk:px-6">
+                <p role="status">{fetched ? "This item is unavailable." : "Loading item…"}</p>
+              </SheetBody>}
             </SheetContent>
           </Sheet>
           {navigation === "bottom" && (

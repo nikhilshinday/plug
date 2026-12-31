@@ -23,6 +23,7 @@ export function principalOption(node: GraphNode): PrincipalOption {
 export function PrincipalPicker({
   label,
   accessory,
+  wrap,
   value,
   options,
   empty,
@@ -32,6 +33,7 @@ export function PrincipalPicker({
 }: {
   label: string;
   accessory?: React.ReactNode;
+  wrap?: boolean;
   value: string;
   options: PrincipalOption[];
   empty?: string;
@@ -54,10 +56,10 @@ export function PrincipalPicker({
           variant="outline"
           aria-label={[label, selectedLabel].filter(Boolean).join(" ")}
           title={selectedLabel}
-          className={cn("min-w-0 justify-start font-normal", className)}
+          className={cn("min-w-0 justify-start font-normal", wrap && "h-auto min-h-11 py-2 text-left whitespace-normal", className)}
         >
           {selected && selected.avatar !== false && (selected.id || selected.node) && portrait(selected)}
-          <span className="truncate">{selectedLabel ?? label}</span>
+          <span className={wrap ? "min-w-0 wrap-anywhere" : "truncate"}>{selectedLabel ?? label}</span>
           {accessory}
           <ChevronDown className="ml-auto shrink-0 text-muted-foreground" />
         </Button>
@@ -77,7 +79,7 @@ export function PrincipalPicker({
               className="flex min-h-10 cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-sm outline-none data-[highlighted]:bg-accent desk:min-h-8"
             >
               {o.avatar !== false && (o.id || o.node) && portrait(o)}
-              <span className="min-w-0 break-words">{o.label ?? o.name}</span>
+              <span className="min-w-0 wrap-anywhere">{o.label ?? o.name}</span>
               <Menu.ItemIndicator className="ml-auto">
                 <Check className="size-4" />
               </Menu.ItemIndicator>

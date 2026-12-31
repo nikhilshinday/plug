@@ -100,6 +100,10 @@ export class LocalPaseo implements Runtime {
     return match;
   }
 
+  async conversation(id: string) {
+    return this.cli(["logs", "--json", "--filter", "text", runtimeId.parse(id)]);
+  }
+
   async cancelAgent(id: string) {
     const response = await this.cli(["agent", "stop", "--json", runtimeId.parse(id)]);
     z.object({ stoppedCount: z.literal(1), agentIds: z.tuple([z.literal(id)]), error: z.null().optional() })
@@ -114,7 +118,8 @@ export class LocalPaseo implements Runtime {
   private async cli(args: string[]) {
     const { stdout } = await run("paseo", ["--home", this.home, ...args], {
       env: { HOME: process.env.HOME, PATH: process.env.PATH, PASEO_HOME: this.home },
-      timeout: args[1] === "run" ? 60_000 : 5000, maxBuffer: 16 * 1024 * 1024,
+      timeout: args[1] === "run" ? 60_000 : args[0] === "logs" ? 12_000 : 5000,
+      maxBuffer: (args[0] === "logs" ? 64 : 16) * 1024 * 1024,
     });
     return stdout;
   }

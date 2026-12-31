@@ -152,6 +152,16 @@ A matching poll without a receipt renews a 30-second in-memory lease per space a
 
 After local acceptance, repeat the same poll with a `queued` field containing the delivery ID. The response contains no new work. Retry the receipt with the original claim's session and agent credential, even if the process has restarted. A receipt cannot claim work or acquire, refresh or replace a presence lease. Retrying a receipt is safe. The delivery audit distinguishes `bridge_pending` and `bridge_indeterminate` as reasons under `waiting`. An unconfirmed handoff remains in the inbox without automatic resend, including after a restart. Queue acceptance yields `queued_in_sink`. The existing subscriber acknowledgement and graph reply remain separate.
 
+### 1.8 Shared agent conversations
+
+The optional `plug.agents` binding property `runtime_fields` lists schema fields grouped with the provider's `id_field` in agent profiles and forms. It defaults to `["provider", "model"]` for existing spaces. Grouping has no effect on permissions.
+
+The `plug.agents` query `conversation` accepts `agent_node_id`, `expected_address` (the full host-qualified binding) and an optional opaque `before` cursor. The response contains `messages` in chronological order with `role` (user or assistant) and `text`, plus `before` for the previous page or null at the start. No graph thread is created. Readers need a visible principal and agent, an explicit `conversation_when` policy permitting the read, and a matching share on the live host. The default is deny.
+
+A control principal can include `conversation_shares` beside `session` and `capabilities` in the authenticated `plug.agents/bridge/capabilities` advertisement. Each share contains `agent_node_id`, `runtime_agent_id` and `reader_node_id`. These grants stay private to the lease. A response may include a `conversation` request with `request_id`, `share` and `before`. After verifying the share locally, the same control principal, credential and session POST to `plug.agents/bridge/conversation` with `host_id`, `provider`, `session`, `request_id` and `page` (the response above or null on failure). The maximum body is 512 KiB.
+
+The daemon holds at most 64 pending reads and one per route and reader. The browser request and host must reach the same daemon within 25 seconds. The host reply is single-use. Plug rechecks the policy, visibility, incarnation, route and lease before returning text. The broker [setup and limits](../../plugins/paseo-plug-auth/OVERVIEW.md#read-a-shared-session-in-plug) describe the separate host opt-in.
+
 ## 2. Sandboxed Surface Bridge Protocol (`postMessage`)
 
 Custom `bundle` `_surface`s run inside `<iframe sandbox="allow-scripts">` (opaque origin, no `allow-same-origin`). They talk to the host shell solely via `window.parent.postMessage`:

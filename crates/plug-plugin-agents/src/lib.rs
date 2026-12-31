@@ -1,5 +1,6 @@
 //! Space-scoped graph principal bindings for agent runtime providers.
 mod bridge;
+mod conversation;
 mod lifecycle;
 use async_trait::async_trait;
 use bridge::{Address, Bridges};
@@ -28,6 +29,7 @@ fn invalid(msg: &str) -> ApiError {
 struct Settings {
     bindings: Vec<Binding>,
     directory_when: Option<String>,
+    conversation_when: Option<String>,
     spawn_when: Option<String>,
     manage_when: Option<String>,
     spawn_node_type: Option<String>,
@@ -39,6 +41,9 @@ struct Binding {
     node_types: Vec<String>,
     provider: ProviderId,
     id_field: String,
+    // Optional display grouping for schema-driven clients.
+    #[serde(default, rename = "runtime_fields")]
+    _runtime_fields: Vec<String>,
 }
 
 impl Settings {
@@ -95,6 +100,7 @@ impl Settings {
 }
 pub struct AgentsPlugin {
     bridges: Bridges,
+    conversations: conversation::Requests,
     sink_ids: Vec<&'static str>,
     messaging: BTreeMap<ProviderId, Arc<dyn AgentMessaging>>,
     management: BTreeMap<ProviderId, Arc<dyn AgentManagement>>,
@@ -107,6 +113,7 @@ impl AgentsPlugin {
     ) -> Self {
         Self {
             bridges: Bridges::default(),
+            conversations: conversation::Requests::default(),
             sink_ids: vec!["agent"],
             messaging: messaging
                 .into_iter()
@@ -339,7 +346,10 @@ impl GraphPlugin for AgentsPlugin {
         if let (Some(eval), Some(expr)) = (&self.evaluator, &cfg.directory_when) {
             eval.validate_expr(expr)?;
         }
-        for expr in [&cfg.spawn_when, &cfg.manage_when].into_iter().flatten() {
+        for expr in [&cfg.spawn_when, &cfg.manage_when, &cfg.conversation_when]
+            .into_iter()
+            .flatten()
+        {
             self.evaluator
                 .as_ref()
                 .ok_or_else(|| invalid("agent policy requires an evaluator"))?
@@ -404,6 +414,9 @@ impl PluginExtension for AgentsPlugin {
         .await
     }
     async fn query(&self, c: PluginQueryContext<'_>) -> Result<Value, ApiError> {
+        if c.name == "conversation" {
+            return self.conversation(c).await;
+        }
         let needs_raw = matches!(c.name, "hosts" | "lifecycle" | "directory");
         let (view, raw, meta) = {
             let mut attempt = 0;

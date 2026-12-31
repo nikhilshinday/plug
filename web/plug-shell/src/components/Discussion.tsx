@@ -1,4 +1,5 @@
-import { Avatar } from "./Avatar";
+import { ActorAvatar, Avatar } from "./Avatar";
+import { ChatMessage } from "./ChatMessage";
 import { CommentRow } from "./CommentRow";
 import { useEffect, useRef, useState } from "react";
 import * as Popover from "@radix-ui/react-popover";
@@ -7,7 +8,7 @@ import { PlugError, randomId } from "../api/plugClient";
 import type { GraphNode } from "../api/types";
 import { useAttachments } from "../hooks/useAttachments";
 import type { useDiscussion } from "../hooks/useDiscussion";
-import { authorName, field, nameOf, related } from "../model";
+import { authorName, field, nameOf, principalFor, related } from "../model";
 import { useDiscussionChannel, useThreadDeliveries, MessageDeliveryStrip } from "../plugins/agents";
 import { useWork } from "../workspace";
 import { AttachmentQueue } from "./AttachmentQueue";
@@ -79,6 +80,8 @@ export function DiscussionTimeline({
   chatRole,
   canAttach,
   canComment = true,
+  inline = false,
+  hideHeading = false,
 }: {
   node: GraphNode;
   discussion: DiscussionResult;
@@ -86,9 +89,12 @@ export function DiscussionTimeline({
   chatRole?: "manager_chat" | "direct_message";
   canAttach: boolean;
   canComment?: boolean;
+  inline?: boolean;
+  hideHeading?: boolean;
 }) {
   const role = chatRole ?? (managerChat ? "manager_chat" : undefined);
   const isChat = role !== undefined;
+  const rail = isChat && !inline;
   const { graph, client, run, refresh, session } = useWork();
   const queue = useAttachments(client, canAttach ? node.id : undefined);
   const [drafts, setDrafts] = useState<Record<string, Draft>>({});
@@ -129,8 +135,8 @@ export function DiscussionTimeline({
   ].sort((a, b) => (a.node.created_at_ms ?? 0) - (b.node.created_at_ms ?? 0));
   const feed = useRef<HTMLOListElement>(null);
   useEffect(() => {
-    if (isChat && feed.current) feed.current.scrollTop = feed.current.scrollHeight;
-  }, [isChat, events.length]);
+    if (rail && feed.current) feed.current.scrollTop = feed.current.scrollHeight;
+  }, [rail, events.length]);
   useEffect(() => {
     if (posted && queue.files.every((f) => f.attached)) {
       queue.clear();
@@ -277,12 +283,10 @@ export function DiscussionTimeline({
               aria-label={role === "direct_message" ? "Direct message" : role === "manager_chat" ? "Project message" : "Comment"}
               aria-description={settings.types?.size === 0 ? undefined : "Type @ to mention a person or graph node."}
               placeholder={
-                isChat
+                role === "direct_message" ? "Write a message…" : isChat
                   ? delivery.recipient
                     ? "Message " + delivery.recipient + "…"
-                    : role === "direct_message"
-                      ? "Message " + nameOf(node) + "…"
-                      : "Post to project discussion…"
+                    : "Post to project discussion…"
                   : replyTo
                     ? "Write a reply…"
                     : "Leave a comment…"
@@ -300,7 +304,7 @@ export function DiscussionTimeline({
         </div>
         <div className="flex min-w-0 items-end justify-between gap-2">
           {isChat && canComment && settings.types?.size !== 0 && (
-            <Button type="button" size="icon-sm" variant="ghost" aria-label="Mention a graph node" title="Mention a graph node"
+            <Button type="button" size="icon-sm" className="size-11 desk:size-9" variant="ghost" aria-label="Mention a graph node" title="Mention a graph node"
               disabled={busy || posted} onClick={() => mentionAction.current?.()}><AtSign /></Button>
           )}
           {canAttach && <AttachmentQueue compact queue={queue} disabled={busy} locked={posted} />}
@@ -325,7 +329,7 @@ export function DiscussionTimeline({
                 size="sm"
                 variant="secondary"
                 aria-label={canComment ? "Send" : "Attach"}
-                className="min-h-8"
+                className={isChat ? "size-11 desk:size-9" : "min-h-8"}
                 disabled={
                   busy ||
                   (Boolean(replyTo) && !thread) ||
@@ -375,6 +379,30 @@ export function DiscussionTimeline({
     { node: item, thread: t }: (typeof events)[number],
     children: typeof events = [],
   ): React.ReactNode {
+    const content = t ? (
+      <>
+        <Markdown>{field(item, "body")}</Markdown>
+        {(discussion.data?.attachments.get(item.id) ?? []).map((f) => (
+          <Artifact
+            key={f.id}
+            node={f}
+            inline={!field(item, "body").includes("plug:blob/" + field(f, "blob_digest"))}
+          />
+        ))}
+        <MessageDeliveryStrip receipts={receipts.filter(r => r.thread_id === t.id && r.node_ids.includes(item.id))} />
+      </>
+    ) : (
+      <Artifact node={item} />
+    );
+    if (role === "direct_message") {
+      const actor = item.created_by;
+      const mine = Boolean(actor && (actor === session.actor?.id ||
+        (session.principal_node && principalFor(graph, actor)?.id === session.principal_node.id)));
+      return <ChatMessage key={item.id} author={authorName(graph, actor)} time={item.created_at_ms}
+        portrait={<ActorAvatar actor={actor} decorative />} alignEnd={mine}>
+        {content}
+      </ChatMessage>;
+    }
     return (
       <CommentRow
         key={item.id}
@@ -411,31 +439,17 @@ export function DiscussionTimeline({
         }
         reply={replyTo === item.id ? composer : undefined}
       >
-        {t ? (
-          <>
-            <Markdown>{field(item, "body")}</Markdown>
-            {(discussion.data?.attachments.get(item.id) ?? []).map((f) => (
-              <Artifact
-                key={f.id}
-                node={f}
-                inline={!field(item, "body").includes("plug:blob/" + field(f, "blob_digest"))}
-              />
-            ))}
-            <MessageDeliveryStrip receipts={receipts.filter(r => r.thread_id === t.id && r.node_ids.includes(item.id))} />
-          </>
-        ) : (
-          <Artifact node={item} />
-        )}
+        {content}
       </CommentRow>
     );
   }
   return (
     <section
       aria-label={role === "direct_message" ? "Direct messages" : role === "manager_chat" ? "Project discussion" : "Discussion"}
-      className={isChat ? "chat-layout" : "grid min-w-0 gap-3"}
+      className={rail ? "chat-layout" : "grid min-w-0 gap-3"}
     >
-      {!isChat && <h3 className="text-sm font-medium">Discussion</h3>}
-      {discussion.status === "error" && canComment && (
+      {!isChat && !hideHeading && <h3 className="text-sm font-medium">Discussion</h3>}
+      {discussion.status === "error" && (canComment || isChat) && (
         <p
           role="alert"
           className={`min-w-0 break-words rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive${isChat ? " mx-4 mt-3" : ""}`}
@@ -448,18 +462,19 @@ export function DiscussionTimeline({
       )}
       <ol
         ref={feed}
-        className={isChat ? "comment-list rail-thread" : "comment-list"}
+        className={rail ? "comment-list rail-thread" : "comment-list"}
         aria-label={isChat ? "Chat messages" : "Comments, oldest first"}
       >
         {events.filter((e) => !parents.has(e.node.id)).map((e) => renderComment(e, replies.get(e.node.id)))}
-        {!events.length && (
+        {!events.length && discussion.status !== "error" && (
           <li className="text-xs text-muted-foreground">
-            {canComment && discussion.status === "loading" ? "Loading discussion…" : "No messages yet."}
+            {(canComment || isChat) && discussion.status === "loading" ? "Loading discussion…" :
+              role === "direct_message" ? "No direct messages in Plug yet." : "No messages yet."}
           </li>
         )}
       </ol>
-      {!events.some((event) => event.node.id === replyTo) && (
-        <div className={isChat ? "rail-composer" : "composer-row"}>
+      {(canAttach || canComment) && !events.some((event) => event.node.id === replyTo) && (
+        <div className={rail ? "rail-composer" : isChat ? "min-w-0" : "composer-row"}>
           {!isChat && <Avatar node={session.principal_node} fallback={session.actor?.id || "You"} size="md" />}
           {composer}
         </div>

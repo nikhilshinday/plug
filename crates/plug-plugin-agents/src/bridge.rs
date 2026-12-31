@@ -53,6 +53,7 @@ pub(super) struct Owner {
 #[derive(Clone)]
 pub(super) struct HostLease {
     pub caps: HostCapabilities,
+    pub shares: Vec<conversation::Share>,
     pub owner: Owner,
     pub session: BridgeSessionId,
     pub received_at_ms: i64,
@@ -68,6 +69,7 @@ impl HostLease {
     ) -> Self {
         Self {
             caps,
+            shares: Vec::new(),
             owner,
             session,
             received_at_ms: SystemClock.now_ms(),

@@ -7,6 +7,7 @@ import type {
   Op,
 } from "../api/types";
 import { apply, fieldOptions, flatten, humanize, linkOp, nameOf } from "../model";
+import { agentBinding } from "../plugins/agentBinding";
 import { useWork } from "../workspace";
 import { Button } from "../components/ui/button";
 import { Input, Label, NativeSelect } from "../components/ui/input";
@@ -94,6 +95,11 @@ export default function SchemaForm({
         only.includes(k) ||
         (!node && schema.required?.includes(k))),
   );
+  const binding = agentBinding(graph.ontology, type);
+  const groups = binding ? [
+    { label: "", fields: props.filter(([key]) => !binding.fields.has(key)) },
+    { label: humanize(binding.provider) + " connection", fields: props.filter(([key]) => binding.fields.has(key)) },
+  ] : [{ label: "", fields: props }];
   const initial = () =>
     Object.fromEntries(
       props.map(([key, s]) => {
@@ -251,60 +257,65 @@ export default function SchemaForm({
         }
       }}
     >
-      {!existingGate && props.map(([key, s]) => {
-        if (decision && key === "kind") return null;
-        const label = s.title ?? humanize(key);
-        const t = inputType(s);
-        const existing = node?.fields[key];
-        const choices = fieldOptions(s)?.filter(o => !o.deprecated || existing === o.value);
-        if (choices && existing != null && !choices.some(o => o.value === existing)) {
-          choices.push({ value: existing, label: String(existing), deprecated: true });
-        }
-        const attrs = {
-          id: "field-" + key,
-          name: key,
-          required: schema.required?.includes(key),
-          value: values[key] ?? "",
-          onChange: (
-            e: React.ChangeEvent<
-              HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement
-            >,
-          ) => setValues({ ...values, [key]: e.target.value }),
-        };
-        return (
-          <Label key={key}>
-            {label}
-            {choices || t === "boolean" ? (
-              <NativeSelect {...attrs}>
-                <option value="">Select…</option>
-                {(choices ?? [true, false].map(value => ({ value, label: String(value) }))).map((v) => (
-                  <option key={String(v.value)} value={String(v.value)}>
-                    {v.label}
-                  </option>
-                ))}
-              </NativeSelect>
-            ) : ["description", "notes"].includes(key) ||
-              t === "object" ||
-              t === "array" ? (
-              <Textarea
-                {...attrs}
-                rows={key === "description" ? 5 : 3}
-                className={t === "object" || t === "array" ? "font-mono text-[13px]" : undefined}
-                placeholder={t === "array" ? "[]" : undefined}
-              />
-            ) : (
-              <Input
-                {...attrs}
-                type={t === "number" || t === "integer" ? "number" : "text"}
-                min={s.minimum}
-                max={s.maximum}
-                step={t === "integer" ? 1 : "any"}
-                minLength={s.minLength}
-              />
-            )}
-          </Label>
-        );
-      })}
+      {!existingGate && groups.map(group => group.fields.length > 0 && (
+        <fieldset key={group.label} className="grid min-w-0 grid-cols-1 gap-3.5">
+          {group.label && <legend className="mb-3 w-full border-t border-border pt-4 text-sm font-semibold">{group.label}</legend>}
+          {group.fields.map(([key, s]) => {
+            if (decision && key === "kind") return null;
+            const label = s.title ?? humanize(key);
+            const t = inputType(s);
+            const existing = node?.fields[key];
+            const choices = fieldOptions(s)?.filter(o => !o.deprecated || existing === o.value);
+            if (choices && existing != null && !choices.some(o => o.value === existing)) {
+              choices.push({ value: existing, label: String(existing), deprecated: true });
+            }
+            const attrs = {
+              id: "field-" + key,
+              name: key,
+              required: schema.required?.includes(key),
+              value: values[key] ?? "",
+              onChange: (
+                e: React.ChangeEvent<
+                  HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement
+                >,
+              ) => setValues({ ...values, [key]: e.target.value }),
+            };
+            return (
+              <Label key={key}>
+                {label}
+                {choices || t === "boolean" ? (
+                  <NativeSelect {...attrs}>
+                    <option value="">Select…</option>
+                    {(choices ?? [true, false].map(value => ({ value, label: String(value) }))).map((v) => (
+                      <option key={String(v.value)} value={String(v.value)}>
+                        {v.label}
+                      </option>
+                    ))}
+                  </NativeSelect>
+                ) : ["description", "notes"].includes(key) ||
+                  t === "object" ||
+                  t === "array" ? (
+                  <Textarea
+                    {...attrs}
+                    rows={key === "description" ? 5 : 3}
+                    className={t === "object" || t === "array" ? "font-mono text-[13px]" : undefined}
+                    placeholder={t === "array" ? "[]" : undefined}
+                  />
+                ) : (
+                  <Input
+                    {...attrs}
+                    type={t === "number" || t === "integer" ? "number" : "text"}
+                    min={s.minimum}
+                    max={s.maximum}
+                    step={t === "integer" ? 1 : "any"}
+                    minLength={s.minLength}
+                  />
+                )}
+              </Label>
+            );
+          })}
+        </fieldset>
+      ))}
       {needsDecision && <>
         <Label>Decision prompt
           <Textarea required rows={3} value={prompt} onChange={e => setPrompt(e.target.value)} />

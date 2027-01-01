@@ -1,19 +1,23 @@
 import { ActorAvatar, Avatar } from "../components/Avatar";
-import { lazy, useEffect, useMemo, useState } from "react";
+import { createContext, lazy, useContext, useEffect, useMemo, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import { ChevronRight } from "lucide-react";
 import type { GraphNode } from "../api/types";
 import { CreateMenu, byName } from "../components/Sidebar";
 import { shellLayout } from "../shellManifest";
 import ManagerChat from "./ManagerChat";
-import { StatusIcon } from "../components/UI";
+import { StateSelect } from "../components/StateSelect";
 import { Button } from "../components/ui/button";
+import { Callout } from "../components/ui/callout";
+import { Label, NativeSelect } from "../components/ui/input";
 import { Markdown } from "../components/ui/markdown";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "../components/ui/tabs";
 import { Textarea } from "../components/ui/textarea";
 import { projectFamily } from "../decisions";
+import { checkSavedStatus, isInterruptedStatusRequest } from "../status";
 import {
   apply,
   field,
+  fieldOptions,
   flatten,
   humanize,
   milestoneProgress,
@@ -38,58 +42,225 @@ const ProjectRulesPanel = lazy(() => import("../plugins/subscriptions").then(m =
 
 type OpenProject = (id: string, tab?: ProjectTab, milestone?: string) => void;
 
+function useHealthOptions() {
+  const { graph } = useWork();
+  const schema = flatten(graph.ontology.node_types.project?.fields_schema ?? {});
+  return (fieldOptions(schema.properties?.status_health) ?? [])
+    .filter(o => typeof o.value === "string" && o.value)
+    .map(o => ({ ...o, value: String(o.value), label: o.label === o.value ? humanize(o.label) : o.label }));
+}
+
 function Health({ node }: { node: GraphNode }) {
   const health = field(node, "status_health");
+  const option = useHealthOptions().find(o => o.value === health);
   return health ? (
     <span className="health" data-health={health}>
       <i />
-      {humanize(health)}
+      {option?.label ?? humanize(health)}
     </span>
   ) : null;
 }
 
-function ProjectStatus({ node }: { node: GraphNode }) {
-  const { graph, client, run } = useWork();
-  const [draft, setDraft] = useState<{ base: GraphNode; text: string }>();
-  const [allowed, setAllowed] = useState(false);
+// Track the value seen when each edit started. Other fields follow live updates.
+type StatusEdit = { base: string; value: string };
+type PendingStatus = { node: GraphNode; fields: Record<string, string> };
+type StatusDraft = { note?: StatusEdit; health?: StatusEdit; pending?: PendingStatus; issue?: "different" };
+
+function editStatus(edit: StatusEdit | undefined, saved: string, value: string) {
+  if (value === saved) return undefined;
+  return { base: edit?.base ?? saved, value };
+}
+
+function StatusConflict({ kind, saved, busy, resolve }: {
+  kind: "note" | "health";
+  saved: string;
+  busy: boolean;
+  resolve: (keepDraft: boolean) => void;
+}) {
+  const cleared = kind === "note" && !saved.trim();
+  const title = kind === "health" ? "Project health changed"
+    : cleared ? "The saved note was cleared" : "The saved note changed";
+  return (
+    <div className="grid min-w-0 gap-2 rounded-md border bg-muted p-2 text-sm">
+      <div role="alert">
+        <p className="font-medium">{title}</p>
+        {!cleared && <p className="max-h-36 overflow-y-auto whitespace-pre-wrap [overflow-wrap:anywhere]">{saved}</p>}
+      </div>
+      <div className="flex flex-wrap gap-2">
+        <Button variant="outline" size="sm" className="h-11 desk:h-8" disabled={busy} onClick={() => resolve(false)}>
+          {cleared ? "Use empty note" : "Use saved " + kind}
+        </Button>
+        <Button variant="outline" size="sm" className="h-11 desk:h-8" disabled={busy} onClick={() => resolve(true)}>
+          {kind === "note" ? "Keep my note" : "Keep my choice"}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+// Tabs unmount their panels. Keep only the draft and in-flight save above
+// the panel so a return to Overview still checks permissions from scratch.
+const StatusEditor = createContext<{
+  draft?: StatusDraft;
+  setDraft: Dispatch<SetStateAction<StatusDraft | undefined>>;
+  busy: boolean;
+  setBusy: (busy: boolean) => void;
+  revRef: { current: number };
+} | null>(null);
+
+function StatusEditorScope({ node, children }: { node: GraphNode; children: ReactNode }) {
+  const [draft, setDraft] = useState<StatusDraft>();
   const [busy, setBusy] = useState(false);
+  const revRef = useRef(node.rev);
+  revRef.current = node.rev;
+  const note = field(node, "status_note");
+  const health = field(node, "status_health");
+  // A matching update may be our own write with a lost response. Retire that
+  // edit so a later change cannot silently resurrect it. Any newer revision
+  // also settles an in-flight optimistic write (expect: rev).
+  useEffect(() => {
+    setDraft(current => {
+      if (!current) return current;
+      const matchedNote = current.note?.value === note;
+      const matchedHealth = current.health?.value === health;
+      const settled = !!current.pending && node.rev > current.pending.node.rev;
+      if (!matchedNote && !matchedHealth && !settled) return current;
+      const nextNote = matchedNote ? undefined : current.note;
+      const nextHealth = matchedHealth ? undefined : current.health;
+      if (!settled) {
+        return current.issue && !nextNote && !nextHealth ? undefined : { ...current, note: nextNote, health: nextHealth };
+      }
+      const confirmed = Object.entries(current.pending!.fields).every(([k, v]) => field(node, k) === v);
+      if (!nextNote && !nextHealth) return undefined;
+      return {
+        note: nextNote,
+        health: nextHealth,
+        pending: undefined,
+        issue: confirmed ? undefined : "different",
+      };
+    });
+  }, [node, node.rev, note, health]);
+
+  return <StatusEditor.Provider value={{ draft, setDraft, busy, setBusy, revRef }}>{children}</StatusEditor.Provider>;
+}
+
+function ProjectStatus({ node }: { node: GraphNode }) {
+  const { graph, client, run, refresh } = useWork();
+  const { draft, setDraft, busy, setBusy, revRef } = useContext(StatusEditor)!;
+  const [access, setAccess] = useState<"checking" | "allowed" | "blocked" | "failed">("checking");
+  const [attempt, setAttempt] = useState(0);
   const [author, setAuthor] = useState<string>();
-  const note = field(node, "status_note").trim() || field(node, "description").trim();
+  // Only the stored note participates in edits. A description is read-only context.
+  const note = field(node, "status_note");
+  const description = field(node, "description");
+  const health = field(node, "status_health");
   const schema = flatten(graph.ontology.node_types.project?.fields_schema ?? {});
   const hasNote = !!schema.properties?.status_note;
+  const options = useHealthOptions();
+  const choices = options.filter(o => !o.deprecated);
+  const firstHealth = choices[0]?.value;
+  const savedHealth = options.find(o => o.value === health)?.label ?? (humanize(health) || "Not set");
+  const noteEdit = hasNote && draft?.note?.value !== note ? draft?.note : undefined;
+  const healthEdit = choices.some(o => o.value === draft?.health?.value && o.value !== health)
+    ? draft?.health : undefined;
+  const noteConflict = noteEdit && noteEdit.base !== note;
+  const healthConflict = healthEdit && healthEdit.base !== health;
+  const changes = {
+    ...(noteEdit && { status_note: noteEdit.value }),
+    ...(healthEdit && { status_health: healthEdit.value }),
+  };
+  const allowed = access === "allowed";
+  const pending = draft?.pending;
+  const hasChanges = Object.keys(changes).length > 0;
+  const canSave = !busy && allowed && !noteConflict && !healthConflict && hasChanges && !pending;
+
+  async function submitStatus(mode: "save" | "check") {
+    const target = mode === "check" ? pending : { node, fields: changes };
+    if (busy || !allowed || !target || (mode === "save" && !canSave)) return;
+    setBusy(true);
+    try {
+      let result: "confirmed" | "different" | "unavailable" = "confirmed";
+      const ok = await run(async () => {
+        if (mode === "save") {
+          try {
+            await apply(client, [{ op: "patch_node", target: node.id, fields: target.fields }], node);
+            return;
+          } catch (error) {
+            if (!isInterruptedStatusRequest(error)) throw error;
+          }
+        }
+        result = await checkSavedStatus(client, target.node, target.fields);
+      });
+      if (!ok) refresh?.();
+      else if (result === "confirmed") {
+        setDraft(current => {
+          if (!current) return undefined;
+          const nextNote = current.note?.value === target.fields.status_note ? undefined : current.note;
+          const nextHealth = current.health?.value === target.fields.status_health ? undefined : current.health;
+          return nextNote || nextHealth ? { note: nextNote, health: nextHealth } : undefined;
+        });
+      } else {
+        setDraft(current => {
+          if (!current) return undefined;
+          const settled = revRef.current > target.node.rev;
+          if (!current.note && !current.health) {
+            return result === "unavailable" && !settled ? { pending: target } : settled ? undefined : {};
+          }
+          if (result === "unavailable" && !settled) {
+            return { ...current, pending: target, issue: undefined };
+          }
+          return { ...current, pending: undefined, issue: "different" };
+        });
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
   useEffect(() => {
     let active = true;
-    setAllowed(false);
-    setAuthor(undefined);
-    if (hasNote) {
-      if (client.demo) setAllowed(true);
-      else
-        void client
-          .rpc("tx.apply", {
-            dry_run: true,
-            changeset: {
-              expect: [{ target: node.id, rev: node.rev }],
-              ops: [
-                { op: "patch_node", target: node.id, fields: { status_note: field(node, "status_note") } },
-              ],
-            },
-          })
-          .then(() => {
-            if (active) setAllowed(true);
-          })
-          .catch(() => {});
+    if (!hasNote && !firstHealth) {
+      setAccess("blocked");
+      return;
     }
+    if (client.demo) {
+      setAccess("allowed");
+      return;
+    }
+    setAccess("checking");
+    // Probe the saved fields only. Retrying access must never submit a draft.
+    void client.rpc("tx.apply", {
+      dry_run: true,
+      changeset: {
+        expect: [{ target: node.id, rev: node.rev }],
+        ops: [{
+          op: "patch_node", target: node.id,
+          fields: hasNote ? { status_note: note } : { status_health: health || firstHealth },
+        }],
+      },
+    }).then(() => {
+      if (active) setAccess("allowed");
+    }).catch((error: unknown) => {
+      if (!active) return;
+      setAccess(isInterruptedStatusRequest(error) ? "failed" : "blocked");
+    });
+    return () => { active = false; };
+  }, [client, node.id, node.rev, hasNote, note, health, firstHealth, attempt]);
+
+  useEffect(() => {
+    let active = true;
+    setAuthor(undefined);
     if (!client.demo && node.rev > 0)
       void client
         .rpc("history.list", { after_rev: node.rev - 1, limit: 1 })
         .then(({ entries }) => {
           const entry = entries[0];
-          const key = field(node, "status_note").trim() ? "status_note" : "description";
           if (
             active &&
             entry?.rev === node.rev &&
             entry.node_diffs.some(
-              (d) => d.node_id === node.id && d.before?.fields[key] !== d.after?.fields[key],
+              d => d.node_id === node.id && (d.before?.fields.status_note !== d.after?.fields.status_note ||
+                d.before?.fields.status_health !== d.after?.fields.status_health),
             )
           )
             setAuthor(entry.actor_id);
@@ -98,7 +269,7 @@ function ProjectStatus({ node }: { node: GraphNode }) {
     return () => {
       active = false;
     };
-  }, [client, node.id, node.rev, hasNote]);
+  }, [client, node.id, node.rev]);
   return (
     <section className="status-card" aria-label="Project status">
       <div className="status-card-meta">
@@ -117,50 +288,110 @@ function ProjectStatus({ node }: { node: GraphNode }) {
           )}
         </div>
         {allowed && !draft && (
-          <Button variant="ghost" size="xs" onClick={() => setDraft({ base: node, text: note })}>
+          <Button variant="ghost" size="xs" className="h-11 desk:h-7" onClick={() => setDraft({})}>
             Edit status
           </Button>
         )}
       </div>
+      {access === "failed" && (
+        <Callout role="alert" tone="warning">
+          Could not check whether you can edit this status.
+          <Button
+            variant="outline"
+            size="sm"
+            className="min-h-11 justify-self-start desk:min-h-8"
+            onClick={() => setAttempt(n => n + 1)}
+          >
+            Retry permission check
+          </Button>
+        </Callout>
+      )}
+      {draft && access === "blocked" && (
+        <Callout role="alert" tone="warning">Status editing is unavailable.</Callout>
+      )}
       {draft ? (
         <form
           className="grid gap-2"
-          onSubmit={async (e) => {
+          onSubmit={e => {
             e.preventDefault();
-            setBusy(true);
-            try {
-              if (
-                await run(() =>
-                  apply(
-                    client,
-                    [{ op: "patch_node", target: node.id, fields: { status_note: draft.text } }],
-                    draft.base,
-                  ),
-                )
-              )
-                setDraft(undefined);
-            } finally {
-              setBusy(false);
-            }
+            void submitStatus("save");
           }}
         >
-          <Textarea
-            aria-label="Project status note"
-            rows={4}
-            value={draft.text}
-            onChange={(e) => setDraft({ ...draft, text: e.target.value })}
-          />
+          {allowed && draft.pending && (
+            <Callout role="alert" tone="warning">
+              Could not confirm the save. Your draft is still here.
+              <Button variant="outline" size="touch" className="justify-self-start" disabled={busy}
+                onClick={() => void submitStatus("check")}>
+                Check saved status
+              </Button>
+            </Callout>
+          )}
+          {allowed && hasChanges && draft.issue === "different" && !noteConflict && !healthConflict && (
+            <Callout role="alert" tone="warning">
+              The saved status differs. Review your draft before saving again.
+            </Callout>
+          )}
+          {choices.length > 0 && (
+            <Label>
+              Project health
+              <NativeSelect
+                className="h-11 desk:h-9"
+                value={healthEdit?.value ?? health}
+                disabled={busy}
+                onChange={e => {
+                  const nextHealth = editStatus(healthEdit, health, e.target.value);
+                  setDraft({ ...draft, health: nextHealth, issue: nextHealth || noteEdit ? draft.issue : undefined });
+                }}
+              >
+                {!choices.some(o => o.value === health) && (
+                  <option value={health}>{savedHealth}</option>
+                )}
+                {choices.map(({ value, label }) => (
+                  <option key={value} value={value}>{label}</option>
+                ))}
+              </NativeSelect>
+            </Label>
+          )}
+          {healthConflict && (
+            <StatusConflict kind="health" saved={savedHealth} busy={busy}
+              resolve={keep => setDraft({ ...draft, issue: undefined, health: keep ? { ...healthEdit, base: health } : undefined })} />
+          )}
+          {hasNote && (
+            <Label>
+              Project status note
+              <Textarea
+                rows={4}
+                disabled={busy}
+                value={noteEdit?.value ?? note}
+                onChange={e => {
+                  const nextNote = editStatus(noteEdit, note, e.target.value);
+                  setDraft({ ...draft, note: nextNote, issue: nextNote || healthEdit ? draft.issue : undefined });
+                }}
+              />
+            </Label>
+          )}
+          {noteConflict && (
+            <StatusConflict kind="note" saved={note} busy={busy}
+              resolve={keep => setDraft({ ...draft, issue: undefined, note: keep ? { ...noteEdit, base: note } : undefined })} />
+          )}
           <div className="flex justify-end gap-2">
-            <Button variant="ghost" size="sm" disabled={busy} onClick={() => setDraft(undefined)}>
+            <Button variant="ghost" size="sm" className="h-11 desk:h-8" disabled={busy} onClick={() => setDraft(undefined)}>
               Cancel
             </Button>
-            <Button type="submit" size="sm" disabled={busy}>
+            <Button type="submit" size="sm" className="h-11 desk:h-8" disabled={!canSave}>
               Save status
             </Button>
           </div>
         </form>
+      ) : note.trim() ? (
+        <Markdown className="status-card-body">{note}</Markdown>
+      ) : description.trim() ? (
+        <>
+          <p className="text-xs font-medium text-muted-foreground">Project description</p>
+          <Markdown className="status-card-body">{description}</Markdown>
+        </>
       ) : (
-        <Markdown className="status-card-body">{note || "No project update yet."}</Markdown>
+        <p className="status-card-body">No project update yet.</p>
       )}
     </section>
   );
@@ -172,42 +403,38 @@ function MilestoneRow({ node, open }: { node: GraphNode; open: () => void }) {
   const { done, total, segments } = milestoneProgress(graph, node);
   const name = nameOf(node);
   const code = /^(M(\d+))\b[\s:·–—-]*/i.exec(name);
-  const state = field(node, "state") || "planned";
   const summary = field(node, "summary").trim();
   const description = field(node, "description").trim();
   const text = expanded && description ? description : summary || description;
   const due = new Date(Number(node.fields.due_at_ms));
   return (
     <article className="milestone-row-card">
-      <button type="button" className="milestone-link" onClick={open} aria-label={"View " + typeLabel(graph.ontology, "task").toLowerCase() + "s for " + name}>
-        <span className="milestone-top">
-          <span className="milestone-id-title">
-            {code && (
-              <span className="m-code" style={{ background: "var(--m" + (Number(code[2]) % 8) + ")" }}>
-                {code[1]}
-              </span>
-            )}
-            <span className="milestone-name">{code ? name.slice(code[0].length) || code[1] : name}</span>
-          </span>
-          <span className="milestone-right">
-            <span className={"state-label " + state}>{humanize(state)}</span>
-            <span className="milestone-count">
-              {done} / {total}
+      <div className="milestone-top">
+        <button type="button" className="milestone-id-title min-h-11 flex-1 text-left hover:underline desk:min-h-8" onClick={open}
+          aria-label={"View " + typeLabel(graph.ontology, "task").toLowerCase() + "s for " + name}>
+          {code && (
+            <span className="m-code" style={{ background: "var(--m" + (Number(code[2]) % 8) + ")" }}>
+              {code[1]}
             </span>
-          </span>
-        </span>
-        <span className="segmented-bar" aria-label={done + " of " + total + " complete"}>
-          {segments.map(({ state, count }) => (
-            <span
-              key={state}
-              title={humanize(state) + " · " + count}
-              className="segment"
-              data-state={state}
-              style={{ flexGrow: count }}
-            />
-          ))}
-        </span>
-      </button>
+          )}
+          <span className="milestone-name wrap-anywhere">{code ? name.slice(code[0].length) || code[1] : name}</span>
+        </button>
+        <div className="milestone-right">
+          <StateSelect node={node} />
+          <span className="milestone-count">{done} / {total}</span>
+        </div>
+      </div>
+      <span className="segmented-bar" aria-label={done + " of " + total + " complete"}>
+        {segments.map(({ state, count }) => (
+          <span
+            key={state}
+            title={humanize(state) + " · " + count}
+            className="segment"
+            data-state={state}
+            style={{ flexGrow: count }}
+          />
+        ))}
+      </span>
       {Number.isFinite(due.getTime()) && node.fields.due_at_ms != null && (
         <time className="section-meta" dateTime={due.toISOString()}>
           Due {due.toLocaleDateString()}
@@ -334,15 +561,13 @@ function OverviewBody({ node, openProject }: { node: GraphNode; openProject: Ope
             </label>
           </div>
           {tasks.slice(0, 6).map((t) => (
-            <button
-              type="button"
-              key={t.id}
-              className="flex min-w-0 items-center gap-2 text-left"
-              onClick={() => inspect(t)}
-            >
-              <StatusIcon state={field(t, "state")} />
-              {nameOf(t)}
-            </button>
+            <div key={t.id} className="flex min-w-0 items-center gap-1.5">
+              <StateSelect node={t} compact />
+              <button type="button" className="min-h-11 min-w-0 flex-1 text-left wrap-anywhere hover:underline desk:min-h-8"
+                onClick={() => inspect(t)}>
+                {nameOf(t)}
+              </button>
+            </div>
           ))}
           {!tasks.length && <p className="section-meta">No {tasksLabel} yet.</p>}
           <Button
@@ -372,7 +597,8 @@ export default function ProjectOverview({
   onModeChange?: (mode: IssueMode) => void;
   openProject: OpenProject;
 }) {
-  const { graph, client, inspect, headRev, run, plugins, desktop = true, milestone } = useWork();
+  const { graph, client, session, inspect, headRev, run, plugins, desktop = true, milestone } = useWork();
+  const editorKey = JSON.stringify([client.space, session.actor?.id, session.principal_node?.id, node.id]);
   const chain = projectLineage(graph, node).reverse();
   const canChat = graph.ontology.node_types.project?.compose?.some((t) => t.trait === "std.commentable");
   const rules = plugins.includes("plug.subscriptions");
@@ -415,11 +641,13 @@ export default function ProjectOverview({
         <ActivityView client={client} graph={graph} scopeNodeId={node.id} scopeLabel={nameOf(node)} placementEdges={projectPlacementEdges} headRev={headRev} onInspectNode={inspect} />
       </TabsContent>
       {rules && <TabsContent value="rules" className="project-tab-panel"><ProjectRulesPanel project={node} /></TabsContent>}
-      <TabsContent value="overview" className="workspace-body">
-        {chat === "left" && canChat && <ManagerChat node={node} side="left" />}
-        <OverviewBody node={node} openProject={openProject} />
-        {chat === "right" && canChat && <ManagerChat node={node} side="right" />}
-      </TabsContent>
+      <StatusEditorScope key={editorKey} node={node}>
+        <TabsContent value="overview" className="workspace-body">
+          {chat === "left" && canChat && <ManagerChat node={node} side="left" />}
+          <OverviewBody node={node} openProject={openProject} />
+          {chat === "right" && canChat && <ManagerChat node={node} side="right" />}
+        </TabsContent>
+      </StatusEditorScope>
       <TabsContent value="work" className="project-tab-panel">
         {milestone && (
           <div className="flex items-center gap-2 border-b border-border px-4 py-2">

@@ -738,6 +738,7 @@
 
   .milestone-id-title {
     display: flex;
+    flex-basis: 9rem;
     align-items: center;
     gap: 10px;
     min-width: 0;
@@ -766,25 +767,9 @@
   .milestone-right {
     display: flex;
     align-items: center;
-    gap: 14px;
-    flex-shrink: 0;
-  }
-
-  .state-label {
-    font-size: 11.5px;
-    font-weight: 500;
-  }
-
-  .state-label.completed {
-    color: var(--state-done);
-  }
-
-  .state-label.active {
-    color: var(--state-progress);
-  }
-
-  .state-label.planned {
-    color: var(--ink-muted);
+    gap: 6px;
+    max-width: 100%;
+    margin-left: auto;
   }
 
   .milestone-count {
@@ -969,8 +954,6 @@
   .health[data-health="at_risk"] { color: var(--state-warn); }
   .health[data-health="off_track"] { color: var(--state-urgent); }
   .subproject-item small { color: var(--ink-meta); }
-  .milestone-link { display: grid; gap: 10px; width: 100%; text-align: left; }
-  .milestone-link:hover .milestone-name { text-decoration: underline; }
   .segmented-bar { background: var(--surface-badge); overflow: hidden; border-radius: 2px; }
   .segment[data-state="done"] { background: var(--state-done); }
   .segment[data-state="in_review"] { background: var(--state-review); }

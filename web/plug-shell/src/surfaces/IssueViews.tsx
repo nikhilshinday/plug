@@ -1,3 +1,4 @@
+import { StateSelect, useTransition } from "../components/StateSelect";
 import { PrincipalPicker } from "../components/PrincipalPicker";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -30,7 +31,6 @@ import {
   projectsFor,
   stateList,
   ticket,
-  transitions,
 } from "../model";
 import { SEARCH_EVENT, useWork } from "../workspace";
 import {
@@ -62,61 +62,6 @@ function GraphView(props: DependencyGraphProps) {
   return Graph ? <Graph {...props} /> : <p role="status">Loading dependency graph…</p>;
 }
 export type IssueMode = "board" | "table" | "graph";
-
-function useTransition(spec: Spec) {
-  const { client, graph, run } = useWork();
-  const options = (n: GraphNode) =>
-    transitions(graph.ontology.node_types[n.node_type], field(n, "state")).filter(
-      (t) => !spec.actions?.length || spec.actions.includes(t.action),
-    );
-  const move = (node: GraphNode, to: string) =>
-    run(async () => {
-      const t = options(node).find((t) => t.to === to);
-      if (!t)
-        throw new Error(
-          "No transition from " + humanize(field(node, "state")) + " to " + humanize(to),
-        );
-      await client.command("std.state_machine", "transition", {
-        node_id: node.id,
-        action: t.action,
-        to_state: to,
-      });
-    });
-  return { options, move };
-}
-
-function StateSelect({ node, spec, compact }: { node: GraphNode; spec: Spec; compact?: boolean }) {
-  const { options, move } = useTransition(spec),
-    state = field(node, "state");
-  const choices = options(node);
-  return (
-    <label
-      className={cn(
-        "relative inline-flex h-8 max-w-full min-w-0 items-center gap-1.5 rounded-md border border-transparent px-1.5 text-[13px] text-subtle-foreground transition-colors hover:border-border hover:bg-accent focus-within:border-border",
-        compact && "w-8 justify-center px-0",
-      )}
-      title={choices.length ? "Change state" : humanize(state)}
-    >
-      <StatusIcon state={state} />
-      {!compact && <span className="truncate">{humanize(state) || "No state"}</span>}
-      <select
-        aria-label={"State for " + nameOf(node)}
-        value={state}
-        disabled={!choices.length}
-        onClick={(e) => e.stopPropagation()}
-        onChange={(e) => void move(node, e.target.value)}
-        className="absolute inset-0 cursor-pointer appearance-none opacity-0 disabled:cursor-default"
-      >
-        <option value={state}>{humanize(state) || "No state"}</option>
-        {choices.map((t) => (
-          <option key={t.action + t.to} value={t.to}>
-            {humanize(t.to)}
-          </option>
-        ))}
-      </select>
-    </label>
-  );
-}
 
 function IssueCard({
   node,
@@ -548,7 +493,7 @@ export default function IssueViews({
             <thead className="sticky top-0 z-[1] bg-background">
               <tr className="border-b border-border text-left text-xs text-muted-foreground">
                 <th className="px-3 py-2 font-medium desk:pl-5">{itemLabel}</th>
-                <th className="px-2 py-2 font-medium">State</th>
+                <th className="px-2 py-2 text-center font-medium desk:pl-4 desk:text-left">State</th>
                 <th className="px-2 py-2 font-medium">Priority</th>
                 <th className="hidden px-2 py-2 font-medium desk:table-cell">Project</th>
                 <th className="hidden px-2 py-2 font-medium desk:table-cell">Kind</th>

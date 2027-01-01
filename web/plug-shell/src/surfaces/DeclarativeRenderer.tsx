@@ -37,7 +37,7 @@ export default function DeclarativeRenderer({
         />
       );
     case "detail":
-      return <DetailView type={spec.node_type} target={node?.id} />;
+      return <DetailView spec={spec} target={node?.id} />;
     case "form":
       return (
         <div className="mx-auto w-full max-w-[640px] px-4 py-5 desk:px-8">

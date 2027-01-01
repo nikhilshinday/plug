@@ -871,7 +871,7 @@ function Shell({
               {[previousDetail, detailNode].map(node => node && (
                 <PanelActivity key={node.id} mode={node === detailNode ? "visible" : "hidden"}>
                   <SheetBody className="pt-4 desk:px-6">
-                    <Detail node={node} onOpenGraph={id => {
+                    <Detail node={node} spec={surface && specOf(surface)} onOpenGraph={id => {
                       detailPushed.current = false;
                       go({name: "work", mode: "graph"}, {project: "", milestone: "", node: id});
                     }} />

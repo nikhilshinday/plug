@@ -796,7 +796,11 @@ async fn conversation_requires_a_live_share_for_this_reader_host_binding_and_ses
         .await
         .unwrap();
         assert_eq!(pending["share"], share);
-        let page = json!({"messages":[{"role":"user","text":"hello"},{"role":"assistant","text":"world"}],"before":null});
+        let page = json!({"messages":[
+            {"role":"user","text":"hello"},
+            {"role":"user","text":"Morning review","presentation":"plug_heartbeat"},
+            {"role":"assistant","text":"world"}
+        ],"before":null});
         let mut reply = json!({"host_id":"north","provider":"demo","session":"wrong","request_id":pending["request_id"],"page":page});
         assert_eq!(
             post(&f, &owner, "conversation", reply.clone())

@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { ArrowDown, ArrowRight, ArrowUp, ChevronDown, History, LockKeyhole, Network, RefreshCw, Server } from "lucide-react";
+import { ArrowDown, ArrowRight, ArrowUp, ChevronDown, History, LockKeyhole, Network, RefreshCw, Server, Sparkles } from "lucide-react";
 import type { GraphNode, Ontology } from "../api/types";
 import { Avatar } from "../components/Avatar";
 import { ChatMessage } from "../components/ChatMessage";
@@ -133,7 +133,7 @@ export function AgentProfile({ node }: { node: GraphNode }) {
   </div>;
 }
 
-type Page = { messages: { role: "user" | "assistant"; text: string }[]; before: string | null };
+type Page = { messages: { role: "user" | "assistant"; text: string; presentation?: "plug_heartbeat" }[]; before: string | null };
 
 function SessionHistory({ node, address, provider }: { node: GraphNode; address: string; provider: string }) {
   const { client, graph } = useWork();
@@ -232,7 +232,19 @@ function SessionHistory({ node, address, provider }: { node: GraphNode; address:
         {page.messages.length ? <ol aria-label="User and assistant messages" className="grid min-w-0 grid-cols-1 gap-5">
           {page.messages.map((m, i) => {
             const user = m.role === "user";
-            return <ChatMessage key={page.messages.length - i} author={user ? "User" : nameOf(node)}
+            const key = page.messages.length - i;
+            if (user && m.presentation === "plug_heartbeat") return <li key={key}>
+              <details className="group">
+                <summary className="flex min-h-11 cursor-pointer list-none items-center gap-2 rounded-md px-1 text-[13px] hover:bg-accent desk:min-h-8 [&::-webkit-details-marker]:hidden">
+                  <Sparkles className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+                  <span className="shrink-0 font-medium">Plug heartbeat</span>
+                  <span className="truncate text-muted-foreground">{m.text.split(/\r?\n/, 1)[0]}</span>
+                  <ChevronDown aria-hidden className="size-3.5 shrink-0 -rotate-90 text-muted-foreground group-open:rotate-0" />
+                </summary>
+                <p className="ml-3 border-l border-border py-1 pl-3 text-[13px] leading-5 wrap-anywhere whitespace-pre-wrap">{m.text}</p>
+              </details>
+            </li>;
+            return <ChatMessage key={key} author={user ? "User" : nameOf(node)}
               portrait={!user && <Avatar node={node} agent decorative />} alignEnd={user}>
               {user ? <p className="whitespace-pre-wrap">{m.text}</p> : <Markdown>{m.text}</Markdown>}
             </ChatMessage>;

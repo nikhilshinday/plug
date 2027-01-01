@@ -10,6 +10,7 @@ import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import contribute from "../../index.server";
+import { plugHeartbeat } from "../../shared/heartbeat";
 import { settingsSchema } from "../../shared/settings";
 import { LifecycleBridge } from "../lifecycle";
 import { Bridge } from "../bridge";
@@ -47,7 +48,10 @@ test("the real open hook consumes each launch label once and supplies a key befo
 test("a launch failure after the open hook retires that command's pending key",
   { timeout: 30000 }, t => checkHandoff(t, "lostLaunch"));
 
-type Scenario = "lostLaunch" | "hooks" | "lifecycle" | "restart" | "diskRecovery" | "mismatch" | "disabled" | "hostSwitch" | "hostSwitchAfterAcceptance" | "disabledAfterClaim" | "disabledAfterAcceptance";
+test("the real schedule handoff renders once as a Plug heartbeat on the addressed host",
+  { timeout: 30000 }, t => checkHandoff(t, "heartbeat"));
+
+type Scenario = "heartbeat" | "lostLaunch" | "hooks" | "lifecycle" | "restart" | "diskRecovery" | "mismatch" | "disabled" | "hostSwitch" | "hostSwitchAfterAcceptance" | "disabledAfterClaim" | "disabledAfterAcceptance";
 async function checkHandoff(t: TestContext, scenario: Scenario) {
   const root = await mkdtemp(join(tmpdir(), "plug-bridge-test-"));
   const key = join(root, "admin");
@@ -64,7 +68,7 @@ async function checkHandoff(t: TestContext, scenario: Scenario) {
   const server = spawn(resolve(process.env.PLUGD_TEST_BIN ?? "../../target/debug/plugd"), [
     "--listen", "127.0.0.1:0", "--sqlite", join(root, "db"),
     "--bootstrap-space", spaceId, "--bootstrap-ontology", fixture,
-    "--bootstrap-admin-token-file", key, "--no-paseo", "--no-skills", "--no-editorial-guard",
+    "--bootstrap-admin-token-file", key, "--no-paseo", "--no-skills", "--no-editorial-guard", "--no-work-dispatch",
   ], { cwd: root, env: { HOME: root, PATH: "/usr/bin:/bin" }, stdio: ["ignore", "ignore", "pipe"] });
   t.after(async () => {
     if (server.pid && server.exitCode === null && server.signalCode === null) {
@@ -84,13 +88,19 @@ async function checkHandoff(t: TestContext, scenario: Scenario) {
   });
   const admin = (await readFile(key, "utf8")).trim();
   async function rpc(method: string, params: object, token = admin) {
-    const res = await fetch(plugServerUrl + "/v1/spaces/" + spaceId + "/rpc", {
-      method: "POST", headers: { Authorization: "Bearer " + token, "Plug-RPC": "1", "Content-Type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-    });
-    const data = await res.json();
-    if (data.error || !res.ok) throw new Error(method + " failed " + (data.error?.code ?? res.status));
-    return data.result;
+    for (let attempt = 0; ; attempt += 1) {
+      const res = await fetch(plugServerUrl + "/v1/spaces/" + spaceId + "/rpc", {
+        method: "POST", headers: { Authorization: "Bearer " + token, "Plug-RPC": "1", "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      });
+      const data = await res.json();
+      if (data.error?.data?.code === "write_conflict" && attempt < 4) {
+        await sleep(40 * (attempt + 1));
+        continue;
+      }
+      if (data.error || !res.ok) throw new Error(method + " failed " + (data.error?.code ?? res.status));
+      return data.result;
+    }
   }
   const seed = await rpc("tx.apply", { changeset: { ops: [
     { op: "create_node", node_type: "human", fields: { name: "Operator", handle: "operator", role: "admin", active: true } },
@@ -250,6 +260,28 @@ async function checkHandoff(t: TestContext, scenario: Scenario) {
     { op: "link_edge", kind: "agent_manager", from: projectId, to: { kind: "local", value: forge.principal.agentNodeId } },
   ] } });
   const writer = await rpc("auth.api_key.mint", { actor_id: "human:operator", principal_node_id: human });
+  if (scenario === "heartbeat") {
+    const schedule_id = "morning-review";
+    const command = (name: string, params: object) =>
+      rpc("plugin.command", { plugin_id: "plug.schedules", name, params }, writer.token);
+    await command("schedule.create", {
+      schedule_id, name: "Morning review", cron: "0 9 * * MON-FRI",
+      target_id: forge.principal.agentNodeId, prompt: "Review pending questions", paused: true,
+    });
+    await command("schedule.run_once", { schedule_id });
+    for (let i = 0; i < 60 && !(await forge.cli.sent()).length; i++) {
+      await forge.bridge.tick();
+      if (!(await forge.cli.sent()).length) await sleep(200);
+    }
+    await laptop.bridge.tick();
+    await forge.bridge.tick();
+    assert.deepEqual(await laptop.cli.sent(), []);
+    assert.deepEqual(await forge.cli.sent(), ["same-agent"]);
+    const text = await forge.cli.message();
+    assert.ok(text.endsWith("Review pending questions"));
+    assert.deepEqual(plugHeartbeat({ type: "user_message", text }), { name: "Morning review", text });
+    return;
+  }
   const opened = await rpc("plugin.command", { plugin_id: "std.threads", name: "thread.open",
     params: { target_id: projectId, anchor: { role: "manager_chat" }, initial_body: "private body" } }, writer.token);
   const thread = opened.results[0].node_id;
@@ -379,6 +411,7 @@ async function checkHandoff(t: TestContext, scenario: Scenario) {
     assert.deepEqual(await forge.cli.sent(), ["same-agent"]);
     const message = await forge.cli.message();
     assert.ok(message.includes(thread) && !message.includes("private body"));
+    assert.equal(plugHeartbeat({ type: "user_message", text: message }), undefined);
   }
   await forge.broker.revokeAgentPrincipal("same-agent");
   await laptop.broker.revokeAgentPrincipal("same-agent");

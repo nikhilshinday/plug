@@ -2,6 +2,7 @@ import { z } from "zod";
 import { nodeId, ulid, type Settings } from "../shared/settings";
 import { runtimeId } from "./address";
 import type { LocalPaseo } from "./localPaseo";
+import { plugHeartbeat } from "../shared/heartbeat";
 import { hash } from "./state";
 
 const share = z.strictObject({ runtime_agent_id: runtimeId, agent_node_id: nodeId, reader_node_id: nodeId });
@@ -18,12 +19,15 @@ export function sharesFor(config: Settings, host: string) {
 // includes reasoning. Never forward a timeline item, metadata or CLI error.
 export function conversationPage(output: string, id: string, before: string | null) {
   const { items } = z.object({
-    agentId: z.literal(id), items: z.array(z.object({ type: z.string(), text: z.string().optional() })),
+    agentId: z.literal(id), items: z.array(z.object({
+      type: z.string(), text: z.string().optional(), images: z.array(z.unknown()).optional(),
+    })),
   }).parse(JSON.parse(output));
   const messages = items.flatMap(item => {
     if (item.type !== "user_message" && item.type !== "assistant_message") return [];
     if (item.text === undefined) throw new Error("Unexpected message format.");
-    return [{ role: item.type === "user_message" ? "user" : "assistant", text: item.text }];
+    return [{ role: item.type === "user_message" ? "user" : "assistant", text: item.text,
+      ...(plugHeartbeat(item) && { presentation: "plug_heartbeat" }) }];
   });
   const cursor = (n: number) => n + "." + hash(JSON.stringify(messages.slice(0, n)));
   const end = before ? Number(before.split(".")[0]) : messages.length;

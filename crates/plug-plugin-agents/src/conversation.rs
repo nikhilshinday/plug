@@ -55,11 +55,21 @@ enum Role {
     Assistant,
 }
 
+// A display hint for existing text only. This does not allow the host to
+// introduce other timeline content, roles or trusted sender identities.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Presentation {
+    PlugHeartbeat,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Message {
     role: Role,
     text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    presentation: Option<Presentation>,
 }
 
 #[derive(Serialize, Deserialize)]

@@ -259,7 +259,11 @@ it("groups renamed binding fields from the ontology and separates graph messages
       ...(dm ? { anchor: { role: "direct_message" } } : {}), initial_body: dm ? "Direct hello" : "General comment" });
   }
   const rpc = w.client.rpc.bind(w.client);
-  const page = vi.fn((before?: string) => ({ messages: [{ role: "assistant", text: before ? "First" : "Latest" }], before: before ? null : "previous" }));
+  const page = vi.fn((before?: string) => ({ messages: before ? [{ role: "assistant", text: "First" }] : [
+    { role: "user", text: "Check in" },
+    { role: "user", presentation: "plug_heartbeat", text: "Morning review\nRead <b>updates</b>." },
+    { role: "assistant", text: "Latest" },
+  ], before: before ? null : "previous" }));
   vi.spyOn(w.client, "rpc").mockImplementation(async (method, params) => {
     if (method === "plugin.query" && (params as {name: string}).name === "conversation") {
       const input = (params as {params: {before?: string}}).params;
@@ -292,8 +296,16 @@ it("groups renamed binding fields from the ontology and separates graph messages
   fireEvent.click(screen.getByRole("button", { name: "Latest" }));
   expect(history.scrollTop).toBe(900);
   const transcript = within(screen.getByRole("region", { name: "Orbit history" }));
-  expect(transcript.getByRole("list", { name: "User and assistant messages" }).textContent).toMatch(/First.*Latest/);
-  expect(transcript.getByText("Read-only · 2 messages")).toBeTruthy();
+  expect(transcript.getByRole("list", { name: "User and assistant messages" }).textContent).toMatch(/First.*Latest/s);
+  expect(transcript.getByText("Read-only · 4 messages")).toBeTruthy();
+  const heartbeat = transcript.getByText("Plug heartbeat").closest("details")!;
+  expect(heartbeat.open).toBe(false);
+  expect(transcript.getAllByText("User")).toHaveLength(1);
+  expect(transcript.getByText("Check in")).toBeTruthy();
+  fireEvent.click(within(heartbeat).getByText("Morning review"));
+  expect(heartbeat.open).toBe(true);
+  expect(heartbeat.querySelector("p")?.textContent).toBe("Morning review\nRead <b>updates</b>.");
+  expect(heartbeat.querySelector("b")).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Discussion" }));
   expect(await screen.findByText("General comment")).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Plug messages" }));

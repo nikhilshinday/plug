@@ -10,8 +10,9 @@ import {
 import type { Fields, GraphNode, Ontology, Plan } from "../api/types";
 import { randomId } from "../api/plugClient";
 import { isPending } from "../decisions";
-import { field, humanize, nameOf, related, ticket } from "../model";
+import { field, nameOf, related, ticket } from "../model";
 import { useWork } from "../workspace";
+import { StateSelect } from "../components/StateSelect";
 import { Empty, SectionLabel, Ticket } from "../components/UI";
 import { Badge } from "../components/ui/badge";
 import { Button } from "../components/ui/button";
@@ -31,20 +32,17 @@ export function Timeline() {
           field(o, "target_node_id") === n.id &&
           field(o, "policy_key") === "prod_release_go",
       );
-    const production = field(n, "environment") === "production";
     return (
       <article
         className="grid gap-2.5 rounded-lg border border-border bg-card p-4"
         key={n.id}
       >
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
             <GitPullRequest className="size-3.5" />
             {field(n, "environment")}
           </span>
-          <Badge tone={production ? "primary" : "neutral"} className="ml-auto">
-            {field(n, "state")}
-          </Badge>
+          <StateSelect node={n} />
         </div>
         <button
           type="button"
@@ -128,21 +126,21 @@ export function Timeline() {
                 Number(a.fields.due_at_ms ?? Infinity) - Number(b.fields.due_at_ms ?? Infinity),
             )
             .map((n) => (
-              <li key={n.id}>
+              <li key={n.id} className="flex min-h-12 flex-wrap items-center gap-x-3 rounded-lg border border-border bg-card px-3.5 py-1.5">
                 <button
                   type="button"
-                  className="flex min-h-12 w-full items-center gap-3 rounded-lg border border-border bg-card px-3.5 text-left transition-colors hover:border-border-strong"
+                  className="flex min-h-11 min-w-0 flex-1 basis-32 items-center gap-3 text-left hover:underline"
                   onClick={() => inspect(n)}
                 >
                   <Flag className="size-4 shrink-0 text-muted-foreground" />
-                  <strong className="min-w-0 flex-1 truncate text-[14px] font-medium">{nameOf(n)}</strong>
-                  <small className="shrink-0 text-xs text-muted-foreground">
-                    {humanize(field(n, "state"))} ·{" "}
-                    {n.fields.due_at_ms
-                      ? new Date(Number(n.fields.due_at_ms)).toLocaleDateString()
-                      : "No due date"}
-                  </small>
+                  <span className="grid min-w-0 gap-0.5">
+                    <strong className="text-[14px] font-medium wrap-anywhere">{nameOf(n)}</strong>
+                    <small className="text-xs text-muted-foreground">
+                      {n.fields.due_at_ms ? new Date(Number(n.fields.due_at_ms)).toLocaleDateString() : "No due date"}
+                    </small>
+                  </span>
                 </button>
+                <StateSelect node={n} />
               </li>
             ))}
         </ul>

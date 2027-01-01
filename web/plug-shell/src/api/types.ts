@@ -136,6 +136,7 @@ export interface Transition {
   action: string;
   to: string;
   from?: string[];
+  guards?: { id: string; when: string; hint?: string }[];
   required_fields?: string[];
 }
 export interface IndexDef {

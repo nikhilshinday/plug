@@ -56,12 +56,15 @@ export const ticket = (node: GraphNode | string) => {
 };
 /** States that end a task's lifecycle even if the ontology doesn't flag them. */
 export const TERMINAL_STATES = new Set(["done", "cancelled", "canceled", "completed"]);
-function statefulConfig(type: TypeDef | undefined): Fields | undefined {
+function stateMachine(type: TypeDef | undefined) {
   const config = type?.compose?.find((t) => t.trait === "std.stateful")?.config;
   const machines = config?.machines as Record<string, Fields> | undefined;
-  return machines
-    ? Object.values(machines).find((m) => (m.field ?? "state") === "state")
-    : config;
+  if (!machines) return (config?.field ?? "state") === "state" ? { config } : undefined;
+  const entry = Object.entries(machines).find(([, m]) => (m.field ?? "state") === "state");
+  return entry && { name: entry[0], config: entry[1] };
+}
+function statefulConfig(type: TypeDef | undefined) {
+  return stateMachine(type)?.config;
 }
 /** Ordered states declared by a type's state machine (or the default set). */
 export function stateList(type: TypeDef | undefined): string[] {
@@ -267,10 +270,13 @@ export function milestoneProgress(graph: Graph, milestone: GraphNode) {
 }
 
 export function transitions(type: TypeDef | undefined, state: string) {
-  const machine = statefulConfig(type);
-  return ((machine?.transitions ?? []) as Transition[]).filter((t) =>
-    t.from?.length ? t.from.includes(state) : t.to !== state,
-  );
+  const machine = stateMachine(type);
+  const config = machine?.config;
+  const states = config?.states as Record<string, { archived?: boolean }> | undefined;
+  if (!states?.[state]) return [];
+  return ((config?.transitions ?? []) as Transition[])
+    .filter(t => t.from?.length ? t.from.includes(state) : !states[state].archived && t.to !== state)
+    .map(t => ({ ...t, machine: machine?.name }));
 }
 export function specOf(surface: GraphNode) {
   return surface.fields.spec as Spec | undefined;

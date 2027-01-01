@@ -1,3 +1,4 @@
+import { StateSelect } from "../components/StateSelect";
 import { PrincipalPicker, principalOption } from "../components/PrincipalPicker";
 import { ActorAvatar, Avatar } from "../components/Avatar";
 import { DiscussionTimeline, FilesPopover } from "../components/Discussion";
@@ -15,7 +16,7 @@ import {
   Timer,
   X,
 } from "lucide-react";
-import type { Fields, GraphNode, Op } from "../api/types";
+import type { Fields, GraphNode, Op, Spec } from "../api/types";
 import { formatResponse, isPending, responseSchema } from "../decisions";
 import { useDiscussion } from "../hooks/useDiscussion";
 import {
@@ -35,7 +36,6 @@ import {
   Kind,
   Priority,
   SectionLabel,
-  StateBadge,
   Ticket,
 } from "../components/UI";
 import { Badge } from "../components/ui/badge";
@@ -257,6 +257,7 @@ const NodeHistoryPanel = lazy(() => import("../activity").then(m => ({ default: 
 
 interface DetailProps {
   node: GraphNode;
+  spec?: Spec;
   onOpenGraph?: (nodeId: string) => void;
 }
 
@@ -365,7 +366,7 @@ function Relations({ node, onOpenGraph }: DetailProps) {
     </section>
   );
 }
-export default function Detail({ node, onOpenGraph }: DetailProps) {
+export default function Detail({ node, spec, onOpenGraph }: DetailProps) {
   const { graph, client, run, session, inspect, headRev, openDecision, plugins } = useWork();
   const [editing, setEditing] = useState(false);
   const type = graph.ontology.node_types[node.node_type],
@@ -435,7 +436,7 @@ export default function Detail({ node, onOpenGraph }: DetailProps) {
         </div>
         {!agent && heading}
         {(!agent || field(node, "state")) && <div className="flex flex-wrap items-center gap-3">
-          <StateBadge state={field(node, "state")} className="text-[13px]" />
+          {field(node, "state") && <StateSelect node={node} spec={spec} detail />}
           {node.node_type === "task" && (
             <>
               <Priority node={node} />
@@ -540,7 +541,8 @@ export default function Detail({ node, onOpenGraph }: DetailProps) {
     </div>
   );
 }
-export function DetailView({ type, target }: { type: string; target?: string }) {
+export function DetailView({ spec, target }: { spec: Spec; target?: string }) {
+  const type = spec.node_type;
   const { graph } = useWork();
   const nodes = graph.nodes.filter((n) => n.node_type === type);
   const [id, setId] = useState(target ?? nodes[0]?.id ?? "");
@@ -557,7 +559,7 @@ export function DetailView({ type, target }: { type: string; target?: string }) 
           ))}
         </NativeSelect>}
       </Label>
-      {node ? <Detail node={node} key={id} /> : <Empty>No items to inspect</Empty>}
+      {node ? <Detail node={node} spec={spec} key={id} /> : <Empty>No items to inspect</Empty>}
     </div>
   );
 }
